@@ -98,6 +98,13 @@ fn allocate_index(inner: &mut Inner) -> u32 {
 }
 
 async fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAddr) {
+    // IX is the only handshake we speak. Anything else is a stray packet or
+    // a protocol violation; drop it without touching a pending handshake so
+    // the genuine reply can still land (handshake/machine.go's
+    // ErrSubtypeMismatch, v1.11.0, #1656).
+    if hdr.subtype != header::handshake_subtype::IX_PSK0 {
+        return;
+    }
     if hdr.remote_index == 0 {
         // Fresh stage-0 from an initiator (matches nebula's convention:
         // stage-0 is always sent with remote_index unset). Allocate our own
@@ -155,14 +162,19 @@ async fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: So
     } else {
         // We are the initiator; hdr.remote_index is our own local index
         // for this in-progress handshake.
-        let Some(PeerState::Handshaking(_)) = inner.peers_by_index.get(&hdr.remote_index) else {
-            return;
-        };
-        let Some(PeerState::Handshaking(hs)) = inner.peers_by_index.remove(&hdr.remote_index)
+        let Some(PeerState::Handshaking(hs)) = inner.peers_by_index.get_mut(&hdr.remote_index)
         else {
             return;
         };
-        let Ok((their_details, keys)) = handshake::finish_initiator(hs, body) else {
+        let result = handshake::finish_initiator(hs, body);
+        // A failed noise read leaves `hs` rolled back: the packet was junk or
+        // forged, so keep waiting for the real reply. Past that point noise
+        // has advanced and the handshake is spent either way.
+        if matches!(result, Err(Error::Noise(_))) {
+            return;
+        }
+        inner.peers_by_index.remove(&hdr.remote_index);
+        let Ok((their_details, keys)) = result else {
             return;
         };
         let Ok(their_cert) =

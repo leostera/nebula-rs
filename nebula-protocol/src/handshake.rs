@@ -162,8 +162,14 @@ pub fn respond(
 /// of the handshake. Returns the peer's cert bytes (still to be verified
 /// by the caller against the configured CA — see `cert::verify`) and the
 /// transport state for steady-state encryption.
+///
+/// An `Error::Noise` return means the noise read itself failed, and snow
+/// rolls `hs` back on that, so the caller can keep it and wait for the
+/// genuine reply (a stray or forged packet at our index shouldn't kill the
+/// handshake — matches handshake/machine.go, v1.11.0, #1656). Any other
+/// error means `hs` has advanced and must be discarded.
 pub fn finish_initiator(
-    mut hs: HandshakeState,
+    hs: &mut HandshakeState,
     stage2_noise_payload: &[u8],
 ) -> Result<(NebulaHandshakeDetails, SplitKeys), Error> {
     let mut payload = vec![0u8; 65535];
@@ -179,7 +185,7 @@ pub fn finish_initiator(
         return Err(Error::HandshakeInvalidRemoteIndex);
     }
 
-    let keys = split_keys(&mut hs)?;
+    let keys = split_keys(hs)?;
     Ok((details, keys))
 }
 
@@ -204,7 +210,7 @@ mod tests {
         let initiator_cert_bytes = b"initiator-cert-bytes".to_vec();
         let responder_cert_bytes = b"responder-cert-bytes".to_vec();
 
-        let (hs, stage0_msg) = stage0(
+        let (mut hs, stage0_msg) = stage0(
             Cipher::AesGcm,
             &initiator_key,
             initiator_cert_bytes.clone(),
@@ -224,7 +230,7 @@ mod tests {
         assert_eq!(their_details_at_responder.initiator_index, 42);
 
         let (their_details_at_initiator, initiator_keys) =
-            finish_initiator(hs, &stage2_msg).unwrap();
+            finish_initiator(&mut hs, &stage2_msg).unwrap();
         assert_eq!(their_details_at_initiator.cert, responder_cert_bytes);
         // The responder's own index must round-trip back to the initiator, so
         // the initiator knows which index to stamp on its outbound data packets.
@@ -286,7 +292,8 @@ mod tests {
     fn initiator_rejects_stage2_with_a_zero_responder_index() {
         let (initiator_key, _) = keypair();
         let (responder_key, _) = keypair();
-        let (hs, stage0_msg) = stage0(Cipher::AesGcm, &initiator_key, b"a".to_vec(), 42).unwrap();
+        let (mut hs, stage0_msg) =
+            stage0(Cipher::AesGcm, &initiator_key, b"a".to_vec(), 42).unwrap();
         // A responder that hands back index 0 is equally unusable.
         let (_, stage2_msg, _) = respond(
             Cipher::AesGcm,
@@ -297,7 +304,7 @@ mod tests {
         )
         .unwrap();
 
-        let Err(err) = finish_initiator(hs, &stage2_msg) else {
+        let Err(err) = finish_initiator(&mut hs, &stage2_msg) else {
             panic!("initiator accepted a zero responder index");
         };
         assert!(matches!(err, Error::HandshakeInvalidRemoteIndex));
@@ -307,7 +314,7 @@ mod tests {
     fn full_ix_handshake_completes_with_chachapoly() {
         let (initiator_key, _) = keypair();
         let (responder_key, _) = keypair();
-        let (hs, stage0_msg) =
+        let (mut hs, stage0_msg) =
             stage0(Cipher::ChaChaPoly, &initiator_key, b"a".to_vec(), 7).unwrap();
         let (_, stage2_msg, _) = respond(
             Cipher::ChaChaPoly,
@@ -317,7 +324,7 @@ mod tests {
             &stage0_msg,
         )
         .unwrap();
-        let (details, _) = finish_initiator(hs, &stage2_msg).unwrap();
+        let (details, _) = finish_initiator(&mut hs, &stage2_msg).unwrap();
         assert_eq!(details.cert, b"b".to_vec());
     }
 }
