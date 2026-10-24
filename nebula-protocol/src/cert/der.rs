@@ -243,8 +243,7 @@ pub struct Details {
     pub issuer: Vec<u8>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn encode_details(d: &Details) -> Vec<u8> {
+pub(crate) fn encode_details(d: &Details) -> Vec<u8> {
     let mut inner = Vec::new();
     write_tlv(&mut inner, TAG_DETAILS_NAME, d.name.as_bytes());
 
