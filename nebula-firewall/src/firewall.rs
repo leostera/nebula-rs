@@ -101,6 +101,23 @@ impl Firewall {
             (guard.version, Arc::clone(&guard.rules))
         };
 
+        // Order matches Go's Drop(): remote/certificate check first, then
+        // the local routable-address check, and only then conntrack.
+        // Conntrack keys on the 5-tuple, not the sender, so consulting it
+        // first would let any peer ride another peer's established flow by
+        // spoofing its source address (#1779).
+        if !remote.owns(packet.remote_addr) {
+            return Err(DropReason::InvalidRemoteIp);
+        }
+
+        if !self
+            .routable_networks
+            .iter()
+            .any(|n| n.contains(&packet.local_addr))
+        {
+            return Err(DropReason::InvalidLocalIp);
+        }
+
         {
             let mut conntrack = self.conntrack.lock().unwrap();
             if let Some((conn_incoming, conn_version)) = conntrack.get(&packet, now) {
@@ -126,20 +143,6 @@ impl Firewall {
                 }
                 conntrack.remove(&packet);
             }
-        }
-
-        // Order matches Go's Drop(): remote/certificate check first, then
-        // the local routable-address check.
-        if !remote.owns(packet.remote_addr) {
-            return Err(DropReason::InvalidRemoteIp);
-        }
-
-        if !self
-            .routable_networks
-            .iter()
-            .any(|n| n.contains(&packet.local_addr))
-        {
-            return Err(DropReason::InvalidLocalIp);
         }
 
         if !rules.matches(&packet, incoming, remote) {
@@ -243,6 +246,26 @@ mod tests {
         let fw = allow_any_firewall();
         fw.evaluate(packet(), true, &remote()).unwrap();
         assert_eq!(fw.evaluate(packet(), false, &remote()), Ok(()));
+    }
+
+    #[test]
+    fn conntrack_does_not_let_another_peer_spoof_an_established_flow() {
+        // Conntrack keys on the 5-tuple alone, not on who sent it. Once
+        // host1 has a flow, host2 replaying host1's source address on the
+        // same tuple must still fail the certificate check (#1779).
+        let fw = allow_any_firewall();
+        fw.evaluate(packet(), true, &remote()).unwrap();
+
+        let spoofer = PeerIdentity {
+            name: "host2".into(),
+            groups: ["default-group".to_string()].into(),
+            vpn_networks: vec!["1.2.3.5/32".parse().unwrap()],
+            ..Default::default()
+        };
+        assert_eq!(
+            fw.evaluate(packet(), true, &spoofer),
+            Err(DropReason::InvalidRemoteIp)
+        );
     }
 
     #[test]
