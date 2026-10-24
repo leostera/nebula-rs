@@ -26,6 +26,9 @@ pub enum Error {
     #[error("certificate contains no networks")]
     CertNoNetworks,
 
+    #[error("cannot sign certificate: {0}")]
+    CertSign(String),
+
     #[error("replayed or too-old packet counter")]
     ReplayedPacket,
 
