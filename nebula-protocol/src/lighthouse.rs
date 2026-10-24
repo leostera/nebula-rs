@@ -96,8 +96,10 @@ pub fn candidate_addrs(meta: &NebulaMeta) -> Vec<SocketAddr> {
         let mut octets = [0u8; 16];
         octets[0..8].copy_from_slice(&v6.hi.to_be_bytes());
         octets[8..16].copy_from_slice(&v6.lo.to_be_bytes());
+        // Unmap `::ffff:a.b.c.d` to plain v4, matching nebula's
+        // protoV6AddrPortToNetAddrPort (#1786).
         out.push(SocketAddr::new(
-            IpAddr::V6(Ipv6Addr::from(octets)),
+            Ipv6Addr::from(octets).to_canonical(),
             v6.port as u16,
         ));
     }
@@ -118,6 +120,32 @@ mod tests {
         )];
         let meta = host_update_notification(vpn_addr, &reachable);
         assert_eq!(candidate_addrs(&meta), reachable);
+    }
+
+    #[test]
+    fn mapped_v6_candidate_is_unmapped_to_v4() {
+        // A peer can report `::ffff:a.b.c.d` in v6_addr_ports. Left as a V6
+        // SocketAddr it can't be sent to from a v4-bound socket, so unmap it
+        // like nebula's protoV6AddrPortToNetAddrPort (v1.11.0, #1786).
+        let mapped = Ipv4Addr::new(192, 0, 2, 7).to_ipv6_mapped().octets();
+        let meta = NebulaMeta {
+            r#type: MessageType::HostQueryReply as i32,
+            details: Some(NebulaMetaDetails {
+                v6_addr_ports: vec![V6AddrPort {
+                    hi: u64::from_be_bytes(mapped[0..8].try_into().unwrap()),
+                    lo: u64::from_be_bytes(mapped[8..16].try_into().unwrap()),
+                    port: 4242,
+                }],
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            candidate_addrs(&meta),
+            vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)),
+                4242
+            )]
+        );
     }
 
     #[test]
