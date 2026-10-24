@@ -80,16 +80,12 @@ fn now_unix() -> i64 {
 }
 
 fn rand_index() -> u32 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    // A cryptographically-strong index isn't required (it's a
-    // connection-identifier, not key material) — nebula itself just calls
-    // `rand.Read` for this; a coarse time-seeded value keeps this crate's
-    // dependency list smaller.
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos();
-    nanos ^ 0x9E37_79B9
+    // Not key material, but it is the only thing an off-path sender has to
+    // guess to aim forged packets at a tunnel, so draw it from the OS RNG
+    // like nebula's `generateIndex` (`rand.Read`) rather than the clock.
+    let mut b = [0u8; 4];
+    getrandom::fill(&mut b).expect("OS RNG is unavailable");
+    u32::from_ne_bytes(b)
 }
 
 fn allocate_index(inner: &mut Inner) -> u32 {
@@ -569,5 +565,21 @@ impl Session {
             .recv()
             .await
             .ok_or(Error::Timeout("session closed"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rand_index_draws_from_the_whole_u32_range() {
+        // The index is the only thing an off-path sender has to guess to
+        // aim packets at a tunnel, so it must not be derived from the
+        // clock. Across 64 draws a uniform u32 sees both values of the top
+        // bit with overwhelming probability; a time-derived one never does.
+        let draws: Vec<u32> = (0..64).map(|_| rand_index()).collect();
+        assert!(draws.iter().any(|i| i & 0x8000_0000 != 0));
+        assert!(draws.iter().any(|i| i & 0x8000_0000 == 0));
     }
 }

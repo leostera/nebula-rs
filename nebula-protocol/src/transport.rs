@@ -47,6 +47,18 @@ impl ReplayWindow {
         }
     }
 
+    /// Returns `true` if `counter` would be accepted, without marking it
+    /// seen. Matches `Bits.Check` (bits.go): callers check before
+    /// authenticating the packet and only `check_and_update` after, so an
+    /// unauthenticated counter can never move the window.
+    pub fn check(&self, counter: u64) -> bool {
+        if counter > self.current {
+            return true;
+        }
+        let diff = self.current - counter;
+        diff < WINDOW_SIZE && !self.is_marked(diff)
+    }
+
     /// Returns `true` and marks `counter` as seen if it's new; `false` if
     /// it's a duplicate or too old to track.
     pub fn check_and_update(&mut self, counter: u64) -> bool {
@@ -221,10 +233,18 @@ impl Transport {
         ciphertext: &[u8],
         out: &mut [u8],
     ) -> Result<usize, Error> {
-        if !self.replay.check_and_update(counter) {
+        // Check, authenticate, then update — the order nebula's
+        // `ConnectionState.Decrypt` uses (#1802). The counter rides in the
+        // header and is attacker-controlled until the AEAD tag verifies;
+        // marking it first would let one forged far-future counter slide
+        // the window past every genuine packet.
+        if !self.replay.check(counter) {
             return Err(Error::ReplayedPacket);
         }
         let plaintext = self.recv_cipher.decrypt(counter, aad, ciphertext)?;
+        if !self.replay.check_and_update(counter) {
+            return Err(Error::ReplayedPacket);
+        }
         out[..plaintext.len()].copy_from_slice(&plaintext);
         Ok(plaintext.len())
     }
@@ -291,6 +311,40 @@ mod tests {
                 .decrypt(counter, aad, &ciphertext[..len], &mut plaintext)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn forged_packet_does_not_advance_the_replay_window() {
+        let a_key = [0x55u8; 32];
+        let b_key = [0x66u8; 32];
+        let mut a_transport = Transport::new(Cipher::AesGcm, a_key, b_key);
+        let mut b_transport = Transport::new(Cipher::AesGcm, b_key, a_key);
+
+        // The header (and so its counter) is unauthenticated until the AEAD
+        // check passes. A forged packet claiming a far-future counter must
+        // not slide the window, or every genuine packet after it lands
+        // "too old" and the tunnel is dead.
+        let mut plaintext = vec![0u8; 128];
+        assert!(matches!(
+            b_transport.decrypt(
+                u64::MAX - 1,
+                b"fake-16-byte-hdr",
+                &[0u8; 32],
+                &mut plaintext
+            ),
+            Err(Error::DecryptFailed)
+        ));
+
+        let aad = b"fake-16-byte-hdr";
+        let counter = a_transport.next_counter();
+        let mut ciphertext = vec![0u8; 128];
+        let len = a_transport
+            .encrypt(counter, aad, b"still alive", &mut ciphertext)
+            .unwrap();
+        let plen = b_transport
+            .decrypt(counter, aad, &ciphertext[..len], &mut plaintext)
+            .unwrap();
+        assert_eq!(&plaintext[..plen], b"still alive");
     }
 
     #[test]
