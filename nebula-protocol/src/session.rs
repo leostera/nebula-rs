@@ -271,7 +271,10 @@ fn handle_lighthouse(inner: &mut Inner, body: &[u8]) {
     }
 }
 
-fn spawn_recv_loop(socket: Arc<UdpSocket>, inner: Arc<Mutex<Inner>>) {
+fn spawn_recv_loop(
+    socket: Arc<UdpSocket>,
+    inner: Arc<Mutex<Inner>>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
         loop {
@@ -297,10 +300,19 @@ fn spawn_recv_loop(socket: Arc<UdpSocket>, inner: Arc<Mutex<Inner>>) {
                 _ => {}
             }
         }
-    });
+    })
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The receiver holds both the socket and Inner while waiting for
+        // packets, including during fallible lighthouse registration.
+        self.receiver.abort();
+    }
 }
 
 pub struct Session {
+    receiver: tokio::task::JoinHandle<()>,
     inner: Arc<Mutex<Inner>>,
     inbox_rx: Mutex<mpsc::UnboundedReceiver<(IpAddr, Vec<u8>)>>,
     local_addr: SocketAddr,
@@ -383,9 +395,8 @@ impl Session {
             inbox_tx,
         }));
 
-        spawn_recv_loop(socket, inner.clone());
-
         let session = Session {
+            receiver: spawn_recv_loop(socket, inner.clone()),
             inner,
             inbox_rx: Mutex::new(inbox_rx),
             local_addr,

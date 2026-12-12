@@ -69,3 +69,57 @@ async fn from_socket_sessions_handshake_and_exchange_bytes() {
     assert_eq!(from, b_vpn);
     assert_eq!(bytes, b"hello from b");
 }
+
+fn config() -> SessionConfig {
+    SessionConfig {
+        ca_cert_pem: fixture("ca.crt"),
+        host_cert_pem: fixture("host-a.crt"),
+        host_key_pem: fixture("host-a.key"),
+        cipher: Cipher::AesGcm,
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        lighthouses: vec![],
+        static_hosts: vec![],
+    }
+}
+
+async fn rebind(addr: SocketAddr) -> std::net::UdpSocket {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match std::net::UdpSocket::bind(addr) {
+                Ok(socket) => return socket,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::task::yield_now().await
+                }
+                Err(e) => panic!("rebind: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("session still owns the UDP socket")
+}
+
+#[tokio::test]
+async fn dropping_sessions_releases_injected_socket() {
+    let mut socket = bound_std_socket();
+    let addr = socket.local_addr().unwrap();
+    for _ in 0..10 {
+        let session = Session::from_socket(config(), socket).await.unwrap();
+        tokio::task::yield_now().await;
+        drop(session);
+        socket = rebind(addr).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_registration_releases_socket() {
+    let socket = bound_std_socket();
+    let addr = socket.local_addr().unwrap();
+    let silent = bound_std_socket();
+    let mut config = config();
+    let lh = "10.100.0.2".parse().unwrap();
+    config.lighthouses.push(lh);
+    config.static_hosts.push((lh, silent.local_addr().unwrap()));
+    assert!(Session::from_socket(config, socket).await.is_err());
+    tokio::task::yield_now().await;
+    std::net::UdpSocket::bind(addr).expect("failed startup leaked the socket");
+}
