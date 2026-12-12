@@ -123,3 +123,94 @@ async fn failed_registration_releases_socket() {
     tokio::task::yield_now().await;
     std::net::UdpSocket::bind(addr).expect("failed startup leaked the socket");
 }
+
+fn peer_config(a: SocketAddr) -> SessionConfig {
+    SessionConfig {
+        host_cert_pem: fixture("host-b.crt"),
+        host_key_pem: fixture("host-b.key"),
+        static_hosts: vec![("10.100.0.1".parse().unwrap(), a)],
+        ..config()
+    }
+}
+
+async fn assert_exchange(a: &Session, b: &Session) {
+    let a_ip = "10.100.0.1".parse().unwrap();
+    let b_ip = "10.100.0.2".parse().unwrap();
+    a.send(b_ip, b"ping").await.unwrap();
+    b.send(a_ip, b"pong").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert_eq!(b.recv().await.unwrap(), (a_ip, b"ping".to_vec()));
+        assert_eq!(a.recv().await.unwrap(), (b_ip, b"pong".to_vec()));
+    })
+    .await
+    .expect("both directions should work");
+}
+
+#[tokio::test]
+async fn simultaneous_handshakes_remain_usable() {
+    let socket = bound_std_socket();
+    let b = Session::new(peer_config(socket.local_addr().unwrap()))
+        .await
+        .unwrap();
+    let mut cfg = config();
+    cfg.static_hosts
+        .push(("10.100.0.2".parse().unwrap(), b.local_addr().unwrap()));
+    let a = Session::from_socket(cfg, socket).await.unwrap();
+    tokio::try_join!(
+        a.connect("10.100.0.2".parse().unwrap()),
+        b.connect("10.100.0.1".parse().unwrap())
+    )
+    .unwrap();
+    assert_exchange(&a, &b).await;
+    recover_with_lost_retry(a, b).await;
+}
+
+#[tokio::test]
+async fn idle_tunnel_recovers_even_when_first_retry_is_lost() {
+    let a = Session::new(config()).await.unwrap();
+    let addr = a.local_addr().unwrap();
+    let b = Session::new(peer_config(addr)).await.unwrap();
+    b.connect("10.100.0.1".parse().unwrap()).await.unwrap();
+    assert_exchange(&a, &b).await;
+    recover_with_lost_retry(a, b).await;
+}
+
+async fn recover_with_lost_retry(a: Session, b: Session) {
+    let addr = a.local_addr().unwrap();
+    drop(a);
+    let silent = rebind(addr).await;
+    silent.set_nonblocking(true).unwrap();
+    let silent = tokio::net::UdpSocket::from_std(silent).unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+    let mut packet = [0; 2048];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(1), silent.recv_from(&mut packet))
+        .await
+        .expect("first retry")
+        .unwrap();
+    use nebula_protocol::header::{Header, message_type};
+    assert_eq!(
+        Header::parse(&packet[..len]).unwrap().type_,
+        message_type::HANDSHAKE
+    );
+    let a = Session::from_socket(config(), silent.into_std().unwrap())
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while a.peer_info("10.100.0.2".parse().unwrap()).await.is_none() {
+            tokio::task::yield_now().await;
+        }
+        a.send("10.100.0.2".parse().unwrap(), b"ready")
+            .await
+            .unwrap();
+        assert_eq!(b.recv().await.unwrap().1, b"ready");
+    })
+    .await
+    .expect("dialer should reconnect without application traffic");
+    assert_exchange(&a, &b).await;
+}

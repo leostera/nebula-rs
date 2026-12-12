@@ -1,8 +1,9 @@
-//! Real-nebula interop test (AES-256-GCM): proves nebula-protocol can
-//! complete a handshake and exchange an IP packet with the actual Go
-//! `nebula` v1.11.0 binary. Requires Docker.
+//! AES-256-GCM interoperability with Go Nebula. The Docker harness
+//! exercises v1.11.0. The restart test uses a local binary (tested with
+//! v1.12.0) and needs no Docker or TUN privileges.
 //!
-//! Run with: cargo test --test interop_aes -- --ignored --nocapture
+//! cargo test --test interop_aes handshake_and_icmp -- --ignored
+//! NEBULA_BIN=/path/to/nebula cargo test --test interop_aes restart -- --ignored
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
 use std::time::Duration;
@@ -130,4 +131,128 @@ async fn handshake_and_icmp_echo_with_real_nebula() {
         .current_dir(&harness)
         .status()
         .ok();
+}
+
+// The disabled Go tun answers ICMP echo requests without Docker or privileges.
+struct GoPeer {
+    child: std::process::Child,
+    config: std::path::PathBuf,
+}
+
+impl Drop for GoPeer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.config);
+    }
+}
+
+impl GoPeer {
+    async fn start(addr: SocketAddr) -> Self {
+        let config = std::env::temp_dir().join(format!(
+            "nebula-restart-{}-{}.yml",
+            std::process::id(),
+            addr.port()
+        ));
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        use std::io::Write;
+        writeln!(
+            std::fs::File::create_new(&config).unwrap(),
+            r#"
+pki:
+  ca: {fixtures}/ca.crt
+  cert: {fixtures}/host-b.crt
+  key: {fixtures}/host-b.key
+listen:
+  host: 127.0.0.1
+  port: {}
+tun:
+  disabled: true
+cipher: aes
+logging:
+  level: error
+firewall:
+  inbound:
+    - {{port: any, proto: icmp, host: any}}
+  outbound:
+    - {{port: any, proto: icmp, host: any}}"#,
+            addr.port()
+        )
+        .unwrap();
+        let mut peer = Self {
+            child: Command::new(std::env::var_os("NEBULA_BIN").unwrap_or_else(|| "nebula".into()))
+                .arg("-config")
+                .arg(&config)
+                .spawn()
+                .unwrap(),
+            config,
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                assert!(peer.child.try_wait().unwrap().is_none(), "Go Nebula exited");
+                if let Err(e) = std::net::UdpSocket::bind(addr) {
+                    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Go peer should bind");
+        peer
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Go Nebula binary"]
+async fn recover_after_go_peer_restart() {
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let peer = GoPeer::start(addr).await;
+    let fixture = |name: &str| {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name),
+        )
+        .unwrap()
+    };
+    let a = Ipv4Addr::new(10, 100, 0, 1);
+    let b = Ipv4Addr::new(10, 100, 0, 2);
+    let session = Session::new(SessionConfig {
+        ca_cert_pem: fixture("ca.crt"),
+        host_cert_pem: fixture("host-a.crt"),
+        host_key_pem: fixture("host-a.key"),
+        cipher: Cipher::AesGcm,
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        lighthouses: vec![],
+        static_hosts: vec![(b.into(), addr)],
+    })
+    .await
+    .unwrap();
+    session.connect(b.into()).await.unwrap();
+    let echo = async |seq| {
+        let packet = build_icmp_echo_request(a, b, 42, seq);
+        loop {
+            session.send(b.into(), &packet).await.unwrap();
+            if let Ok(Ok((from, reply))) =
+                tokio::time::timeout(Duration::from_millis(250), session.recv()).await
+            {
+                assert_eq!(from, IpAddr::V4(b));
+                assert_eq!(reply[20], 0);
+                assert_eq!(&reply[24..], &packet[24..]);
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), echo(1))
+        .await
+        .expect("before restart");
+    drop(peer);
+    let _replacement = GoPeer::start(addr).await;
+    tokio::time::timeout(Duration::from_secs(20), echo(2))
+        .await
+        .expect("after restart");
 }
