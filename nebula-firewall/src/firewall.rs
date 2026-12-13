@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,13 @@ pub enum DropReason {
     InvalidLocalIp,
     #[error("remote address is not in remote certificate networks")]
     InvalidRemoteIp,
+    /// The peer's own VPN address lies outside every network we handle.
+    #[error("remote address is not within a network that we handle")]
+    PeerRejected,
+    /// An inbound source in one of our VPN networks, claimed through the
+    /// peer's unsafe network: it belongs to another node.
+    #[error("remote address is in our vpn networks but arrived via the peer's unsafe network")]
+    UnsafeVpnOverlap,
     #[error("no matching rule in firewall table")]
     NoMatchingRule,
 }
@@ -37,7 +45,67 @@ pub struct Firewall {
     rules: RwLock<VersionedRules>,
     conntrack: Mutex<Conntrack>,
     options: FirewallOptions,
+    vpn_networks: Vec<IpNet>,
     routable_networks: Vec<IpNet>,
+}
+
+/// How a remote address relates to a peer's certificate, as Go's
+/// `HostInfo.buildNetworks` (v1.12.0 hostmap.go) records it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NetworkType {
+    /// One of the peer's own addresses, inside our VPN networks.
+    Vpn,
+    /// One of the peer's own addresses, outside our VPN networks.
+    VpnPeer,
+    /// Inside one of the peer's unsafe networks.
+    Unsafe,
+    /// Inside both one of the peer's unsafe networks and our VPN networks.
+    UnsafeVpnOverlap,
+}
+
+/// Longest-prefix lookup over the table Go builds per peer. Unsafe networks
+/// go in first: one inside our VPN networks is all overlap, otherwise only
+/// our VPN networks inside it are. The peer's own addresses go in last, as
+/// host routes, so an overlap of the same prefix cannot replace them.
+fn remote_network_type(
+    vpn_networks: &[IpNet],
+    peer: &PeerIdentity,
+    addr: IpAddr,
+) -> Option<NetworkType> {
+    let mut table = Vec::new();
+    for unsafe_network in &peer.unsafe_networks {
+        let unsafe_network = unsafe_network.trunc();
+        if vpn_networks.iter().any(|v| v.contains(&unsafe_network)) {
+            table.push((unsafe_network, NetworkType::UnsafeVpnOverlap));
+        } else {
+            table.push((unsafe_network, NetworkType::Unsafe));
+            for vpn in vpn_networks.iter().filter(|v| unsafe_network.contains(*v)) {
+                table.push((vpn.trunc(), NetworkType::UnsafeVpnOverlap));
+            }
+        }
+    }
+    for network in &peer.vpn_networks {
+        let own = network.addr();
+        let kind = if vpn_networks.iter().any(|v| v.contains(&own)) {
+            NetworkType::Vpn
+        } else {
+            NetworkType::VpnPeer
+        };
+        table.push((IpNet::from(own), kind));
+    }
+    // Equal lengths that both contain `addr` are the same prefix, where a
+    // later insert replaces an earlier one.
+    table
+        .into_iter()
+        .filter(|(network, _)| network.contains(&addr))
+        .fold(
+            None,
+            |best: Option<(u8, NetworkType)>, (network, kind)| match best {
+                Some((len, _)) if len > network.prefix_len() => best,
+                _ => Some((network.prefix_len(), kind)),
+            },
+        )
+        .map(|(_, kind)| kind)
 }
 
 impl Firewall {
@@ -71,6 +139,7 @@ impl Firewall {
             }),
             conntrack: Mutex::new(Conntrack::new()),
             options,
+            vpn_networks: assigned_networks,
             routable_networks,
         }
     }
@@ -106,8 +175,14 @@ impl Firewall {
         // Conntrack keys on the 5-tuple, not the sender, so consulting it
         // first would let any peer ride another peer's established flow by
         // spoofing its source address (#1779).
-        if !remote.owns(packet.remote_addr) {
-            return Err(DropReason::InvalidRemoteIp);
+        match remote_network_type(&self.vpn_networks, remote, packet.remote_addr) {
+            None => return Err(DropReason::InvalidRemoteIp),
+            Some(NetworkType::VpnPeer) => return Err(DropReason::PeerRejected),
+            // Outbound, the other node's address is only a destination.
+            Some(NetworkType::UnsafeVpnOverlap) if incoming => {
+                return Err(DropReason::UnsafeVpnOverlap);
+            }
+            Some(_) => {}
         }
 
         if !self
@@ -313,16 +388,17 @@ mod tests {
         .unwrap();
         let fw = Firewall::new(b.build(), options(), assigned, vec![]);
 
+        // The peer must be inside our VPN network, or Go rejects it first.
         let remote = PeerIdentity {
             name: "host1".into(),
             groups: ["default-group".to_string()].into(),
-            vpn_networks: vec!["2222::2/128".parse().unwrap()],
+            vpn_networks: vec!["fd00::2/128".parse().unwrap()],
             ..Default::default()
         };
 
         let on_host = Packet {
             local_addr: "fd00::1".parse().unwrap(),
-            remote_addr: "2222::2".parse().unwrap(),
+            remote_addr: "fd00::2".parse().unwrap(),
             local_port: 10,
             remote_port: 90,
             protocol: Protocol::Udp,
@@ -336,7 +412,7 @@ mod tests {
 
         let off_host = Packet {
             local_addr: "fd12::34".parse().unwrap(),
-            remote_addr: "2222::2".parse().unwrap(),
+            remote_addr: "fd00::2".parse().unwrap(),
             local_port: 10,
             remote_port: 90,
             protocol: Protocol::Udp,

@@ -310,6 +310,8 @@ fn go_release_ephyra_matches_generated_firewall_policies() {
         let rust = match firewall.evaluate(packet, case.incoming, &peer) {
             Ok(()) => "allow",
             Err(DropReason::InvalidRemoteIp) => "invalid_remote",
+            Err(DropReason::PeerRejected) => "peer_rejected",
+            Err(DropReason::UnsafeVpnOverlap) => "unsafe_overlap",
             Err(DropReason::InvalidLocalIp) => "invalid_local",
             Err(DropReason::NoMatchingRule) => "no_rule",
         };

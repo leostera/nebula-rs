@@ -412,17 +412,17 @@ fn drop_enforce_ip_match_over_ipv6() {
     let remote = PeerIdentity {
         name: "host1".into(),
         groups: ["default-group".to_string()].into(),
-        vpn_networks: vec!["2222::2/128".parse().unwrap()],
+        vpn_networks: vec!["fd00::2/128".parse().unwrap()],
         ..Default::default()
     };
 
     assert!(
-        fw.evaluate(packet("fd00::1", "2222::2", 10, 90), true, &remote)
+        fw.evaluate(packet("fd00::1", "fd00::2", 10, 90), true, &remote)
             .is_ok(),
         "exact assigned v6 address is routable"
     );
     assert!(
-        fw.evaluate(packet("fd12::34", "2222::2", 10, 90), true, &remote)
+        fw.evaluate(packet("fd12::34", "fd00::2", 10, 90), true, &remote)
             .is_err(),
         "another address inside the /8 is not routable"
     );
@@ -476,4 +476,71 @@ fn any_protocol_fragment_rule_does_not_match_icmp() {
             Err(nebula_firewall::DropReason::NoMatchingRule),
         );
     }
+}
+
+/// Mirrors TestFirewall_Drop_EnforceIPMatch's "Block a vpn peer packet" and
+/// the unsafe-overlap cases from v1.12.0: a peer outside our VPN networks is
+/// rejected, and a peer's unsafe route cannot claim our other nodes' VPN
+/// addresses as inbound sources.
+#[test]
+fn drop_vpn_peers_and_unsafe_routes_overlapping_our_vpn_network() {
+    let assigned = vec!["1.1.1.1/8".parse().unwrap()];
+    let mut b = RuleSetBuilder::new(assigned.clone(), false, false);
+    for incoming in [true, false] {
+        b.add_rule(
+            incoming,
+            Protocol::Any,
+            PortSpec::Any,
+            vec!["any".into()],
+            None,
+            None,
+            LocalCidrSpec::Unset,
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let fw = Firewall::new(b.build(), options(), assigned, vec![]);
+    let peer = |vpn: &str, unsafe_network: Option<&str>| PeerIdentity {
+        vpn_networks: vec![vpn.parse().unwrap()],
+        unsafe_networks: unsafe_network
+            .into_iter()
+            .map(|n| n.parse().unwrap())
+            .collect(),
+        ..Default::default()
+    };
+
+    let outside = peer("2.2.2.2/32", None);
+    assert_eq!(
+        fw.evaluate(packet("1.1.1.1", "2.2.2.2", 10, 90), true, &outside),
+        Err(nebula_firewall::DropReason::PeerRejected)
+    );
+
+    // Inside our /8, so the whole route is overlap.
+    let inside = peer("1.2.3.4/32", Some("1.2.0.0/16"));
+    let other_node = packet("1.1.1.1", "1.2.3.9", 10, 90);
+    assert_eq!(
+        fw.evaluate(other_node, true, &inside),
+        Err(nebula_firewall::DropReason::UnsafeVpnOverlap)
+    );
+    assert!(
+        fw.evaluate(other_node, false, &inside).is_ok(),
+        "outbound is only a destination"
+    );
+    assert!(
+        fw.evaluate(packet("1.1.1.1", "1.2.3.4", 11, 90), true, &inside)
+            .is_ok(),
+        "the peer's own address is not overlap"
+    );
+
+    // Covering our /8: only the part inside our network is overlap.
+    let covering = peer("1.2.3.4/32", Some("0.0.0.0/7"));
+    assert!(
+        fw.evaluate(packet("1.1.1.1", "0.9.9.9", 12, 90), true, &covering)
+            .is_ok()
+    );
+    assert_eq!(
+        fw.evaluate(packet("1.1.1.1", "1.9.9.9", 13, 90), true, &covering),
+        Err(nebula_firewall::DropReason::UnsafeVpnOverlap)
+    );
 }
