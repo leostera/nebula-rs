@@ -10,7 +10,7 @@ export NEBULA_BIN="$work/nebula" NEBULA_FIXTURES="$work" NEBULA_VECTORS="$work/v
 export NEBULA_WIRE="$work/wire-check"
 # One test binary built inside the release package answers every oracle.
 export NEBULA_FIREWALL_ORACLE="$work/oracle.test" NEBULA_PACKET_ORACLE="$work/oracle.test"
-export NEBULA_REPLAY_ORACLE="$work/oracle.test"
+export NEBULA_REPLAY_ORACLE="$work/oracle.test" NEBULA_META_ORACLE="$work/oracle.test"
 root=$PWD
 filter=go_release
 case "${1:-}" in
@@ -42,7 +42,8 @@ esac
   fi
   cp "$root/nebula-firewall/tests/interop/rust_firewall_oracle_test.go" \
     "$root/nebula-listener/tests/interop/rust_packet_oracle_test.go" \
-    "$root/nebula-protocol/tests/interop/rust_replay_oracle_test.go" .
+    "$root/nebula-protocol/tests/interop/rust_replay_oracle_test.go" \
+    "$root/nebula-protocol/tests/interop/rust_meta_oracle_test.go" .
   go test -mod=readonly -c -o "$NEBULA_FIREWALL_ORACLE" .
 )
 cargo test --locked -p nebula-protocol -p nebula-firewall -p nebula-listener \

@@ -172,3 +172,106 @@ fn go_release_ephyra_generated_wire_fields() {
     oracle.finish();
     report.assert_passed();
 }
+
+#[test]
+#[ignore = "run tests/interop/release.sh to build the pinned Go lighthouse oracle"]
+fn go_release_ephyra_lighthouse_messages() {
+    use ephyra::{Config, GenExt, check, classify, gens};
+    use nebula_protocol::{
+        lighthouse,
+        wire::{NebulaMeta, nebula_meta::MessageType},
+    };
+    use serde_json::{Value, json};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::process::Command;
+
+    let executable = std::env::var_os("NEBULA_META_ORACLE").unwrap();
+    let mut oracle =
+        go_oracle::GoOracle::start(Command::new(executable).arg("-test.run=^TestRustMetaOracle$"));
+    // 0: IPv4, 1: IPv4-mapped IPv6, 2: IPv6.
+    let ip = || {
+        (
+            gens::int(0u8..=2),
+            gens::int::<u64>(..),
+            gens::int::<u64>(..),
+        )
+            .map(|(family, hi, lo)| {
+                let v4 = Ipv4Addr::from(lo as u32);
+                match family {
+                    0 => IpAddr::V4(v4),
+                    1 => IpAddr::V6(v4.to_ipv6_mapped()),
+                    _ => IpAddr::V6(Ipv6Addr::from((u128::from(hi) << 64) | u128::from(lo))),
+                }
+            })
+    };
+    let cases = (
+        gens::bool(),
+        ip(),
+        gens::vec((ip(), gens::int::<u16>(..))).len(0..=12),
+    );
+    let parse = |value: &Value| -> Vec<SocketAddr> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().parse().unwrap())
+            .collect()
+    };
+    let report = check(
+        &Config::default().tests(1024),
+        cases,
+        |(query, vpn, addrs)| {
+            let candidates: Vec<_> = addrs
+                .into_iter()
+                .map(|(ip, port)| SocketAddr::new(ip, port))
+                .collect();
+            classify(query, "HostQuery");
+            classify(vpn.is_ipv6(), "IPv6 VPN address");
+            classify(
+                candidates.iter().any(|a| a.is_ipv4()) && candidates.iter().any(|a| a.is_ipv6()),
+                "mixed families",
+            );
+            // Go reads both repeated fields in order, v4 first, and unmaps 4-in-6.
+            let mut expected = candidates.clone();
+            expected.sort_by_key(SocketAddr::is_ipv6);
+            for addr in &mut expected {
+                addr.set_ip(addr.ip().to_canonical());
+            }
+
+            // Rust encodes, Go decodes and re-encodes.
+            let (message, kind) = if query {
+                (lighthouse::host_query(vpn), MessageType::HostQuery)
+            } else {
+                (
+                    lighthouse::host_update_notification(vpn, &candidates),
+                    MessageType::HostUpdateNotification,
+                )
+            };
+            let bytes = message.encode_to_vec();
+            let go = oracle.query(json!({"Meta": hex::encode(&bytes)}));
+            assert_eq!(go.get("Error"), None, "{go}");
+            assert_eq!(go["Type"], json!(kind as i32));
+            assert_eq!(go["Vpn"], json!(vpn.to_canonical().to_string()));
+            assert_eq!(go["Version"], json!(2));
+            let decoded = parse(&go["Addrs"]);
+            assert_eq!(decoded, if query { vec![] } else { expected.clone() });
+            assert_eq!(go["Encoded"], json!(hex::encode(&bytes)), "byte-identical");
+
+            // Go encodes a lighthouse reply the way its cache does, Rust decodes.
+            let listed: Vec<_> = candidates.iter().map(ToString::to_string).collect();
+            let go = oracle.query(json!({"Reply": listed, "Vpn": vpn.to_string()}));
+            let reply = hex::decode(go["Encoded"].as_str().unwrap()).unwrap();
+            let reply = NebulaMeta::decode(reply.as_slice()).unwrap();
+            assert_eq!(reply.r#type, MessageType::HostQueryReply as i32);
+            let details = reply.details.as_ref().unwrap();
+            assert_eq!(
+                lighthouse::addr_to_ip(details.vpn_addr.as_ref().unwrap()),
+                vpn.to_canonical()
+            );
+            assert_eq!(lighthouse::candidate_addrs(&reply), expected);
+        },
+    );
+    oracle.finish();
+    println!("{report}");
+    report.assert_passed();
+}
