@@ -6,13 +6,14 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use prost::Message;
 use snow::HandshakeState;
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio::time::{Instant, timeout};
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::time::{Instant, timeout_at};
 
 use crate::cert::der::{Certificate, Curve, Network};
 use crate::cert::verify::verify_host_cert;
@@ -40,6 +41,12 @@ pub struct SessionConfig {
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const LOOKUP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDSHAKE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const LIGHTHOUSE_UPDATE_INTERVAL: Duration = Duration::from_secs(10);
+/// Maximum number of decrypted data packets waiting for a Session reader.
+pub const INBOX_CAPACITY: usize = 128;
 const PROBE_INTERVAL: Duration = Duration::from_secs(3);
 const TEST_REQUEST: u8 = 0;
 const TEST_REPLY: u8 = 1;
@@ -49,7 +56,36 @@ struct Pending {
     target: IpAddr,
     previous: Option<u32>,
     deadline: Instant,
-    ready: Option<oneshot::Sender<()>>,
+    ready: Option<watch::Sender<bool>>,
+    packet: Vec<u8>,
+    candidates: Arc<[SocketAddr]>,
+    next_candidate: usize,
+    retry_at: Instant,
+}
+
+impl Pending {
+    fn send_next(&mut self, socket: &UdpSocket) -> std::io::Result<usize> {
+        let remote = self.candidates[self.next_candidate];
+        self.next_candidate = (self.next_candidate + 1) % self.candidates.len();
+        socket.try_send_to(&self.packet, remote)
+    }
+}
+
+struct HandshakeReply {
+    request: Vec<u8>,
+    packet: Vec<u8>,
+}
+
+struct Lookup {
+    result: watch::Sender<Option<Arc<[SocketAddr]>>>,
+    deadline: Instant,
+    next_query: Instant,
+}
+
+impl Lookup {
+    fn active(&self, now: Instant) -> bool {
+        self.deadline > now && self.result.receiver_count() > 0
+    }
 }
 
 // Only the dialer probes idle tunnels. Keep the current tunnel usable
@@ -72,21 +108,24 @@ impl Liveness {
 }
 
 enum PeerState {
-    Handshaking(Pending),
-    Established {
-        transport: Transport,
-        liveness: Option<Liveness>,
-        remote: SocketAddr,
-        vpn_addr: IpAddr,
-        /// The peer's verified certificate, kept so the listener can build
-        /// a firewall `PeerIdentity` for it (name/groups/networks).
-        cert: Certificate,
-        /// The *peer's* local index, stamped on the `remote_index` header
-        /// field of every data packet we send them (nebula's
-        /// `hostinfo.remoteIndexId`). Distinct from the key this session is
-        /// stored under in `peers_by_index`, which is *our* local index.
-        remote_index: u32,
-    },
+    Handshaking(Box<Pending>),
+    Established(Box<Established>),
+}
+
+struct Established {
+    transport: Transport,
+    liveness: Option<Liveness>,
+    remote: SocketAddr,
+    vpn_addr: IpAddr,
+    /// The peer's verified certificate, kept so the listener can build
+    /// a firewall `PeerIdentity` for it (name/groups/networks).
+    cert: Certificate,
+    handshake_reply: Option<HandshakeReply>,
+    /// The *peer's* local index, stamped on the `remote_index` header
+    /// field of every data packet we send them (nebula's
+    /// `hostinfo.remoteIndexId`). Distinct from the key this session is
+    /// stored under in `peers_by_index`, which is *our* local index.
+    remote_index: u32,
 }
 
 struct Inner {
@@ -97,11 +136,16 @@ struct Inner {
     cipher: Cipher,
     vpn_addr: IpAddr,
     lighthouses: Vec<IpAddr>,
-    known_addrs: HashMap<IpAddr, SocketAddr>,
+    static_addrs: HashMap<IpAddr, Arc<[SocketAddr]>>,
+    discovered_addrs: HashMap<IpAddr, Arc<[SocketAddr]>>,
+    next_probe: Instant,
+    next_lighthouse_update: Instant,
+    local_addr: SocketAddr,
     peers_by_index: HashMap<u32, PeerState>,
     index_by_vpn_addr: HashMap<IpAddr, u32>,
-    lighthouse_waiters: HashMap<IpAddr, oneshot::Sender<Vec<SocketAddr>>>,
-    inbox_tx: mpsc::UnboundedSender<(IpAddr, Vec<u8>)>,
+    lighthouse_waiters: HashMap<IpAddr, Lookup>,
+    inbox_tx: mpsc::Sender<(IpAddr, Vec<u8>)>,
+    inbox_dropped: Arc<AtomicU64>,
 }
 
 fn now_unix() -> i64 {
@@ -133,18 +177,16 @@ fn set_current(inner: &mut Inner, vpn_addr: IpAddr, index: u32) {
     if let Some(old) = inner.index_by_vpn_addr.insert(vpn_addr, index) {
         // A peer we dialed may later initiate a new tunnel itself.
         // Continue monitoring it across that change of direction.
-        if let Some(PeerState::Established {
-            liveness: Some(_), ..
-        }) = inner.peers_by_index.remove(&old)
-            && let Some(PeerState::Established { liveness, .. }) =
-                inner.peers_by_index.get_mut(&index)
+        if let Some(PeerState::Established(previous)) = inner.peers_by_index.remove(&old)
+            && previous.liveness.is_some()
+            && let Some(PeerState::Established(current)) = inner.peers_by_index.get_mut(&index)
         {
-            *liveness = Some(Liveness::new());
+            current.liveness = Some(Liveness::new());
         }
     }
 }
 
-async fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAddr) {
+fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAddr) {
     // IX is the only handshake we speak. Anything else is a stray packet or
     // a protocol violation; drop it without touching a pending handshake so
     // the genuine reply can still land (handshake/machine.go's
@@ -181,6 +223,19 @@ async fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: So
             return;
         };
 
+        // A retry of the same Noise request must get the original reply.
+        // Re-running Noise would replace the responder's transport keys.
+        if let Some(PeerState::Established(current)) = inner
+            .index_by_vpn_addr
+            .get(&vpn_addr)
+            .and_then(|index| inner.peers_by_index.get(index))
+            && let Some(previous) = &current.handshake_reply
+            && previous.request == body
+        {
+            let _ = inner.socket.try_send_to(&previous.packet, from);
+            return;
+        }
+
         let mut header_bytes = [0u8; header::LEN];
         Header {
             version: header::VERSION,
@@ -192,21 +247,25 @@ async fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: So
         .encode(&mut header_bytes);
         let mut packet = header_bytes.to_vec();
         packet.extend_from_slice(&reply);
-        if inner.socket.send_to(&packet, from).await.is_err() {
-            return;
-        }
+        // A socket write failure leaves the original reply available for
+        // retransmission. No socket readiness wait is needed under Inner.
+        let _ = inner.socket.try_send_to(&packet, from);
 
         inner.peers_by_index.insert(
             index,
-            PeerState::Established {
+            PeerState::Established(Box::new(Established {
                 transport: Transport::new(inner.cipher, keys.send_key, keys.recv_key),
                 liveness: None,
                 remote: from,
                 vpn_addr,
                 cert: their_cert,
+                handshake_reply: Some(HandshakeReply {
+                    request: body.to_vec(),
+                    packet,
+                }),
                 // The initiator's index — where our outbound data packets go.
                 remote_index: their_details.initiator_index,
-            },
+            })),
         );
         set_current(inner, vpn_addr, index);
     } else {
@@ -217,6 +276,16 @@ async fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: So
             return;
         };
         if pending.deadline <= Instant::now() {
+            let (peer, candidates) = (pending.target, Arc::clone(&pending.candidates));
+            inner.peers_by_index.remove(&hdr.remote_index);
+            forget_discovered(inner, peer, &candidates);
+            return;
+        }
+        if pending
+            .ready
+            .as_ref()
+            .is_some_and(|ready| ready.receiver_count() == 0)
+        {
             inner.peers_by_index.remove(&hdr.remote_index);
             return;
         }
@@ -254,31 +323,32 @@ async fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: So
         let current = inner.index_by_vpn_addr.get(&target).copied();
         if current != previous
             && inner.vpn_addr > target
-            && let Some(PeerState::Established { liveness, .. }) =
+            && let Some(PeerState::Established(current)) =
                 current.and_then(|index| inner.peers_by_index.get_mut(&index))
         {
-            *liveness = Some(Liveness::new());
+            current.liveness = Some(Liveness::new());
             if let Some(tx) = ready {
-                let _ = tx.send(());
+                let _ = tx.send(true);
             }
             return;
         }
         inner.peers_by_index.insert(
             hdr.remote_index,
-            PeerState::Established {
+            PeerState::Established(Box::new(Established {
                 transport: Transport::new(inner.cipher, keys.send_key, keys.recv_key),
                 liveness: Some(Liveness::new()),
                 remote: from,
                 vpn_addr,
                 cert: their_cert,
+                handshake_reply: None,
                 // The responder's index, learned from the stage-2 reply — where
                 // our outbound data packets go.
                 remote_index: their_details.responder_index,
-            },
+            })),
         );
         set_current(inner, vpn_addr, hdr.remote_index);
         if let Some(tx) = ready {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
     }
 }
@@ -286,29 +356,32 @@ async fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: So
 // Only authenticated traffic counts as proof of liveness. In particular,
 // an unauthenticated RecvError must never tear down a working tunnel.
 fn handle_encrypted(inner: &mut Inner, hdr: &Header, aad: &[u8], body: &[u8]) {
-    let Some(PeerState::Established {
-        transport,
-        vpn_addr,
-        liveness,
-        ..
-    }) = inner.peers_by_index.get_mut(&hdr.remote_index)
-    else {
+    let Some(PeerState::Established(peer)) = inner.peers_by_index.get_mut(&hdr.remote_index) else {
         return;
     };
     let mut out = vec![0u8; body.len()];
-    let Ok(len) = transport.decrypt(hdr.message_counter, aad, body, &mut out) else {
+    let Ok(len) = peer
+        .transport
+        .decrypt(hdr.message_counter, aad, body, &mut out)
+    else {
         return;
     };
-    if let Some(watch) = liveness {
+    if let Some(watch) = &mut peer.liveness {
         *watch = Liveness::new();
     }
     out.truncate(len);
-    let vpn_addr = *vpn_addr;
+    let vpn_addr = peer.vpn_addr;
     match hdr.type_ {
         header::message_type::MESSAGE => {
-            let _ = inner.inbox_tx.send((vpn_addr, out));
+            if let Err(mpsc::error::TrySendError::Full(_)) =
+                inner.inbox_tx.try_send((vpn_addr, out))
+            {
+                inner.inbox_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        header::message_type::LIGHTHOUSE => handle_lighthouse(inner, &out),
+        header::message_type::LIGHTHOUSE if inner.lighthouses.contains(&vpn_addr) => {
+            handle_lighthouse(inner, &out);
+        }
         header::message_type::TEST if hdr.subtype == TEST_REQUEST => {
             send_test(inner, vpn_addr, TEST_REPLY, &out);
         }
@@ -333,9 +406,14 @@ fn handle_lighthouse(inner: &mut Inner, body: &[u8]) {
             .and_then(|d| d.vpn_addr.as_ref())
             .map(lighthouse::addr_to_ip)
         {
-            inner.known_addrs.insert(vpn_addr, addrs[0]);
-            if let Some(tx) = inner.lighthouse_waiters.remove(&vpn_addr) {
-                let _ = tx.send(addrs);
+            let cached = inner.discovered_addrs.entry(vpn_addr).or_default();
+            if cached.as_ref() != addrs.as_slice() {
+                *cached = Arc::from(addrs);
+            }
+            if let Some(lookup) = inner.lighthouse_waiters.remove(&vpn_addr)
+                && lookup.active(Instant::now())
+            {
+                let _ = lookup.result.send(Some(Arc::clone(cached)));
             }
         }
     }
@@ -344,22 +422,12 @@ fn handle_lighthouse(inner: &mut Inner, body: &[u8]) {
 fn begin_handshake(
     inner: &mut Inner,
     target: IpAddr,
-    ready: Option<oneshot::Sender<()>>,
-) -> Result<Vec<u8>, Error> {
+    candidates: Arc<[SocketAddr]>,
+    ready: Option<watch::Sender<bool>>,
+) -> Result<Instant, Error> {
     let index = allocate_index(inner);
     let cert_bytes = inner.host_cert.encode_for_handshake();
     let (hs, msg) = handshake::stage0(inner.cipher, &inner.host_private_key, cert_bytes, index)?;
-    inner.peers_by_index.insert(
-        index,
-        PeerState::Handshaking(Pending {
-            hs,
-            target,
-            previous: inner.index_by_vpn_addr.get(&target).copied(),
-            ready,
-            deadline: Instant::now() + HANDSHAKE_TIMEOUT,
-        }),
-    );
-
     let mut header_bytes = [0u8; header::LEN];
     Header {
         version: header::VERSION,
@@ -371,7 +439,36 @@ fn begin_handshake(
     .encode(&mut header_bytes);
     let mut packet = header_bytes.to_vec();
     packet.extend_from_slice(&msg);
-    Ok(packet)
+    let now = Instant::now();
+    let deadline = now + HANDSHAKE_TIMEOUT;
+    let mut pending = Pending {
+        hs,
+        target,
+        previous: inner.index_by_vpn_addr.get(&target).copied(),
+        ready,
+        deadline,
+        packet,
+        candidates,
+        next_candidate: 0,
+        retry_at: now + HANDSHAKE_RETRY_INTERVAL,
+    };
+    // Skip an incompatible address family or another synchronous I/O
+    // failure without delaying the next candidate.
+    for attempt in 1..=pending.candidates.len() {
+        match pending.send_next(&inner.socket) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                pending.next_candidate = 0;
+                break;
+            }
+            Err(error) if attempt == pending.candidates.len() => return Err(error.into()),
+            Err(_) => {}
+        }
+    }
+    inner
+        .peers_by_index
+        .insert(index, PeerState::Handshaking(Box::new(pending)));
+    Ok(deadline)
 }
 
 fn encrypted_packet(
@@ -386,23 +483,17 @@ fn encrypted_packet(
         .index_by_vpn_addr
         .get(&vpn_addr)
         .ok_or(Error::PeerUnreachable(vpn_addr))?;
-    let Some(PeerState::Established {
-        transport,
-        remote,
-        remote_index,
-        ..
-    }) = inner.peers_by_index.get_mut(&index)
-    else {
+    let Some(PeerState::Established(peer)) = inner.peers_by_index.get_mut(&index) else {
         return Err(Error::PeerUnreachable(vpn_addr));
     };
     // Data packets carry the *peer's* index in the header so the peer
     // can look the tunnel up by its own local index (inside.go:359).
-    let peer_index = *remote_index;
+    let peer_index = peer.remote_index;
     // The header must be built *before* encryption: it's the AEAD
     // associated data (nebula authenticates the header alongside
     // the payload — see the module-level comment in `transport`),
     // so the counter it embeds has to already be chosen.
-    let counter = transport.next_counter();
+    let counter = peer.transport.next_counter();
     let mut header_bytes = [0u8; header::LEN];
     Header {
         version: header::VERSION,
@@ -414,12 +505,14 @@ fn encrypted_packet(
     .encode(&mut header_bytes);
 
     let mut ciphertext = vec![0u8; payload.len() + 32];
-    let len = transport.encrypt(counter, &header_bytes, payload, &mut ciphertext)?;
+    let len = peer
+        .transport
+        .encrypt(counter, &header_bytes, payload, &mut ciphertext)?;
     ciphertext.truncate(len);
 
     let mut packet = header_bytes.to_vec();
     packet.extend_from_slice(&ciphertext);
-    Ok((packet, *remote))
+    Ok((packet, peer.remote))
 }
 
 // The receive loop must not block on a full socket while holding Inner.
@@ -438,42 +531,119 @@ fn send_test(inner: &mut Inner, vpn_addr: IpAddr, subtype: u8, payload: &[u8]) {
 
 fn maintain(inner: &mut Inner) {
     let now = Instant::now();
+    let mut queries = Vec::new();
+    inner.lighthouse_waiters.retain(|peer, lookup| {
+        if !lookup.active(now) {
+            return false;
+        }
+        if now >= lookup.next_query {
+            queries.push(*peer);
+            lookup.next_query = now + LOOKUP_RETRY_INTERVAL;
+        }
+        true
+    });
+    for peer in queries {
+        send_lighthouse_query(inner, peer);
+    }
+    let probe = now >= inner.next_probe;
+    if probe {
+        inner.next_probe = now + PROBE_INTERVAL;
+    }
     let mut probes = Vec::new();
     let mut retries = Vec::new();
+    let mut pending_targets = std::collections::HashSet::new();
+    let mut expired = Vec::new();
     inner.peers_by_index.retain(|_, peer| {
         match peer {
             PeerState::Handshaking(pending) => {
-                return pending.deadline > now
-                    && !pending
-                        .ready
-                        .as_ref()
-                        .is_some_and(oneshot::Sender::is_closed);
+                if pending.deadline <= now {
+                    expired.push((pending.target, Arc::clone(&pending.candidates)));
+                    return false;
+                }
+                if pending
+                    .ready
+                    .as_ref()
+                    .is_some_and(|ready| ready.receiver_count() == 0)
+                {
+                    return false;
+                }
+                pending_targets.insert(pending.target);
+                if now >= pending.retry_at {
+                    pending.retry_at = now + HANDSHAKE_RETRY_INTERVAL;
+                    let _ = pending.send_next(&inner.socket);
+                }
             }
-            PeerState::Established {
-                vpn_addr,
-                remote,
-                liveness: Some(watch),
-                ..
-            } => {
-                if now >= watch.retry_at {
-                    retries.push((*vpn_addr, *remote));
-                    watch.retry_at = now + watch.backoff;
-                    watch.backoff = (watch.backoff * 2).min(Duration::from_secs(30));
-                } else if now.duration_since(watch.last_rx) >= PROBE_INTERVAL {
-                    probes.push(*vpn_addr);
+            PeerState::Established(peer) if probe => {
+                if let Some(watch) = &mut peer.liveness {
+                    if now >= watch.retry_at {
+                        retries.push((peer.vpn_addr, peer.remote));
+                        watch.retry_at = now + watch.backoff;
+                        watch.backoff = (watch.backoff * 2).min(Duration::from_secs(30));
+                    } else if now.duration_since(watch.last_rx) >= PROBE_INTERVAL {
+                        probes.push(peer.vpn_addr);
+                    }
                 }
             }
             _ => {}
         }
         true
     });
+    for (peer, candidates) in expired {
+        forget_discovered(inner, peer, &candidates);
+    }
     for addr in probes {
         send_test(inner, addr, TEST_REQUEST, &[]);
     }
     for (addr, remote) in retries {
-        if let Ok(packet) = begin_handshake(inner, addr, None) {
-            let _ = inner.socket.try_send_to(&packet, remote);
+        if !pending_targets.contains(&addr) {
+            let candidates = inner
+                .static_addrs
+                .get(&addr)
+                .or_else(|| inner.discovered_addrs.get(&addr))
+                .cloned()
+                .unwrap_or_else(|| Arc::from([remote]));
+            let _ = begin_handshake(inner, addr, candidates, None);
         }
+    }
+
+    if now >= inner.next_lighthouse_update {
+        inner.next_lighthouse_update = now + LIGHTHOUSE_UPDATE_INTERVAL;
+        if !inner.lighthouses.is_empty() {
+            let payload = lighthouse::host_update_notification(inner.vpn_addr, &[inner.local_addr])
+                .encode_to_vec();
+            for lighthouse in inner.lighthouses.clone() {
+                send_lighthouse(inner, lighthouse, &payload);
+            }
+        }
+    }
+}
+
+fn forget_discovered(inner: &mut Inner, peer: IpAddr, candidates: &Arc<[SocketAddr]>) {
+    if inner
+        .discovered_addrs
+        .get(&peer)
+        .is_some_and(|cached| Arc::ptr_eq(cached, candidates))
+    {
+        inner.discovered_addrs.remove(&peer);
+    }
+}
+
+fn send_lighthouse_query(inner: &mut Inner, peer: IpAddr) {
+    let payload = lighthouse::host_query(peer).encode_to_vec();
+    for lighthouse in inner.lighthouses.clone() {
+        send_lighthouse(inner, lighthouse, &payload);
+    }
+}
+
+fn send_lighthouse(inner: &mut Inner, lighthouse: IpAddr, payload: &[u8]) {
+    if let Ok((packet, remote)) = encrypted_packet(
+        inner,
+        lighthouse,
+        header::message_type::LIGHTHOUSE,
+        0,
+        payload,
+    ) {
+        let _ = inner.socket.try_send_to(&packet, remote);
     }
 }
 
@@ -483,7 +653,7 @@ fn spawn_recv_loop(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
-        let mut ticks = tokio::time::interval(PROBE_INTERVAL);
+        let mut ticks = tokio::time::interval(HANDSHAKE_RETRY_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let (n, from) = tokio::select! {
@@ -499,17 +669,17 @@ fn spawn_recv_loop(
             let Ok(hdr) = Header::parse(&buf[..n]) else {
                 continue;
             };
-            let header_bytes = buf[..header::LEN].to_vec();
-            let body = buf[header::LEN..n].to_vec();
+            let header_bytes = &buf[..header::LEN];
+            let body = &buf[header::LEN..n];
             let mut inner_guard = inner.lock().await;
             match hdr.type_ {
                 t if t == header::message_type::HANDSHAKE => {
-                    handle_handshake(&mut inner_guard, &hdr, &body, from).await;
+                    handle_handshake(&mut inner_guard, &hdr, body, from);
                 }
                 header::message_type::MESSAGE
                 | header::message_type::LIGHTHOUSE
                 | header::message_type::TEST => {
-                    handle_encrypted(&mut inner_guard, &hdr, &header_bytes, &body);
+                    handle_encrypted(&mut inner_guard, &hdr, header_bytes, body);
                 }
                 _ => {}
             }
@@ -528,7 +698,8 @@ impl Drop for Session {
 pub struct Session {
     receiver: tokio::task::JoinHandle<()>,
     inner: Arc<Mutex<Inner>>,
-    inbox_rx: Mutex<mpsc::UnboundedReceiver<(IpAddr, Vec<u8>)>>,
+    inbox_rx: Mutex<mpsc::Receiver<(IpAddr, Vec<u8>)>>,
+    inbox_dropped: Arc<AtomicU64>,
     local_addr: SocketAddr,
 }
 
@@ -589,9 +760,16 @@ impl Session {
             .ok_or(Error::CertNoNetworks)?
             .addr;
 
+        socket.writable().await?;
         let socket = Arc::new(socket);
         let local_addr = socket.local_addr()?;
-        let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
+        let (inbox_tx, inbox_rx) = mpsc::channel(INBOX_CAPACITY);
+        let inbox_dropped = Arc::new(AtomicU64::new(0));
+        let mut static_addrs = HashMap::<_, Vec<_>>::new();
+        for (peer, candidate) in config.static_hosts {
+            static_addrs.entry(peer).or_default().push(candidate);
+        }
+        let now = Instant::now();
 
         let inner = Arc::new(Mutex::new(Inner {
             socket: socket.clone(),
@@ -601,17 +779,26 @@ impl Session {
             cipher: config.cipher,
             vpn_addr,
             lighthouses: config.lighthouses.clone(),
-            known_addrs: config.static_hosts.into_iter().collect(),
+            static_addrs: static_addrs
+                .into_iter()
+                .map(|(peer, candidates)| (peer, Arc::from(candidates)))
+                .collect(),
+            discovered_addrs: HashMap::new(),
+            local_addr,
+            next_probe: now + PROBE_INTERVAL,
+            next_lighthouse_update: now + LIGHTHOUSE_UPDATE_INTERVAL,
             peers_by_index: HashMap::new(),
             index_by_vpn_addr: HashMap::new(),
             lighthouse_waiters: HashMap::new(),
             inbox_tx,
+            inbox_dropped: Arc::clone(&inbox_dropped),
         }));
 
         let session = Session {
             receiver: spawn_recv_loop(socket, inner.clone()),
             inner,
             inbox_rx: Mutex::new(inbox_rx),
+            inbox_dropped,
             local_addr,
         };
         session.register_with_lighthouses().await?;
@@ -628,9 +815,10 @@ impl Session {
     pub async fn peer_info(&self, vpn_addr: IpAddr) -> Option<PeerInfo> {
         let inner = self.inner.lock().await;
         let index = *inner.index_by_vpn_addr.get(&vpn_addr)?;
-        let PeerState::Established { cert, .. } = inner.peers_by_index.get(&index)? else {
+        let PeerState::Established(peer) = inner.peers_by_index.get(&index)? else {
             return None;
         };
+        let cert = &peer.cert;
         Some(PeerInfo {
             name: cert.details.name.clone(),
             groups: cert.details.groups.clone(),
@@ -662,58 +850,126 @@ impl Session {
         Ok(())
     }
 
-    async fn resolve(&self, vpn_addr: IpAddr) -> Result<SocketAddr, Error> {
-        {
-            let inner = self.inner.lock().await;
-            if let Some(addr) = inner.known_addrs.get(&vpn_addr) {
-                return Ok(*addr);
-            }
-        }
-        let (rx, lighthouses) = {
+    async fn resolve(&self, vpn_addr: IpAddr) -> Result<Arc<[SocketAddr]>, Error> {
+        let (mut rx, deadline) = {
             let mut inner = self.inner.lock().await;
-            let (tx, rx) = oneshot::channel();
-            inner.lighthouse_waiters.insert(vpn_addr, tx);
-            (rx, inner.lighthouses.clone())
+            if let Some(addrs) = inner
+                .static_addrs
+                .get(&vpn_addr)
+                .or_else(|| inner.discovered_addrs.get(&vpn_addr))
+            {
+                return Ok(Arc::clone(addrs));
+            }
+            if inner.lighthouses.is_empty() {
+                return Err(Error::PeerUnreachable(vpn_addr));
+            }
+            let now = Instant::now();
+            if let Some(lookup) = inner.lighthouse_waiters.get(&vpn_addr)
+                && lookup.active(now)
+            {
+                (lookup.result.subscribe(), lookup.deadline)
+            } else {
+                let (result, rx) = watch::channel(None);
+                let deadline = now + LOOKUP_TIMEOUT;
+                inner.lighthouse_waiters.insert(
+                    vpn_addr,
+                    Lookup {
+                        result,
+                        deadline,
+                        next_query: now + LOOKUP_RETRY_INTERVAL,
+                    },
+                );
+                send_lighthouse_query(&mut inner, vpn_addr);
+                (rx, deadline)
+            }
         };
-        let meta = lighthouse::host_query(vpn_addr);
-        let payload = meta.encode_to_vec();
-        for lh in lighthouses {
-            // Lighthouses are already established by `register_with_lighthouses`
-            // before a `Session` is ever handed out, so this send targets an
-            // existing tunnel; a failure here just means that lighthouse won't
-            // get a chance to answer, not that the whole resolve should abort.
-            let _ = self
-                .send_typed(lh, header::message_type::LIGHTHOUSE, &payload)
-                .await;
+        let result = timeout_at(deadline, rx.wait_for(Option::is_some)).await;
+        match result {
+            Ok(Ok(addrs)) => Ok(Arc::clone(addrs.as_ref().unwrap())),
+            _ => Err(Error::PeerUnreachable(vpn_addr)),
         }
-        let addrs = timeout(Duration::from_secs(5), rx)
-            .await
-            .map_err(|_| Error::PeerUnreachable(vpn_addr))?
-            .map_err(|_| Error::PeerUnreachable(vpn_addr))?;
-        addrs
-            .first()
-            .copied()
-            .ok_or(Error::PeerUnreachable(vpn_addr))
     }
 
     pub async fn connect(&self, vpn_addr: IpAddr) -> Result<(), Error> {
-        let remote = self.resolve(vpn_addr).await?;
-        let (tx, rx) = oneshot::channel();
-        let (socket, packet) = {
+        let candidates = self.resolve(vpn_addr).await?;
+        let (mut rx, deadline, candidates) = {
             let mut inner = self.inner.lock().await;
-            let packet = begin_handshake(&mut inner, vpn_addr, Some(tx))?;
-            (inner.socket.clone(), packet)
+            let pending = inner.peers_by_index.values().find_map(|peer| {
+                let PeerState::Handshaking(pending) = peer else {
+                    return None;
+                };
+                let ready = pending.ready.as_ref()?;
+                (pending.target == vpn_addr
+                    && pending.deadline > Instant::now()
+                    && ready.receiver_count() > 0)
+                    .then(|| {
+                        (
+                            ready.subscribe(),
+                            pending.deadline,
+                            Arc::clone(&pending.candidates),
+                        )
+                    })
+            });
+            if let Some(pending) = pending {
+                pending
+            } else {
+                let (tx, rx) = watch::channel(false);
+                let deadline = match begin_handshake(
+                    &mut inner,
+                    vpn_addr,
+                    Arc::clone(&candidates),
+                    Some(tx),
+                ) {
+                    Ok(deadline) => deadline,
+                    Err(error) => {
+                        forget_discovered(&mut inner, vpn_addr, &candidates);
+                        return Err(error);
+                    }
+                };
+                (rx, deadline, candidates)
+            }
         };
-        socket.send_to(&packet, remote).await?;
-        timeout(HANDSHAKE_TIMEOUT, rx)
-            .await
-            .map_err(|_| Error::Timeout("handshake"))?
-            .map_err(|_| Error::HandshakeFailed("cancelled".into()))
+        let result = timeout_at(deadline, async {
+            rx.wait_for(|ready| *ready).await.map(|_| ())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Err(_) | Ok(Err(_)) if Instant::now() >= deadline => {
+                forget_discovered(&mut *self.inner.lock().await, vpn_addr, &candidates);
+                Err(Error::Timeout("handshake"))
+            }
+            Err(_) => Err(Error::Timeout("handshake")),
+            Ok(Err(_)) => Err(Error::HandshakeFailed("cancelled".into())),
+        }
+    }
+
+    /// Number of decrypted data packets dropped because the receive queue was full.
+    pub fn inbox_dropped(&self) -> u64 {
+        self.inbox_dropped.load(Ordering::Relaxed)
     }
 
     pub async fn send(&self, vpn_addr: IpAddr, payload: &[u8]) -> Result<(), Error> {
         self.send_typed(vpn_addr, header::message_type::MESSAGE, payload)
             .await
+    }
+
+    /// Sends through an established tunnel without waiting for UDP writability.
+    /// If the socket is busy, returns an I/O error with kind `WouldBlock`.
+    pub async fn try_send(&self, vpn_addr: IpAddr, payload: &[u8]) -> Result<(), Error> {
+        let (packet, remote, socket) = {
+            let mut inner = self.inner.lock().await;
+            let (packet, remote) = encrypted_packet(
+                &mut inner,
+                vpn_addr,
+                header::message_type::MESSAGE,
+                0,
+                payload,
+            )?;
+            (packet, remote, Arc::clone(&inner.socket))
+        };
+        socket.try_send_to(&packet, remote)?;
+        Ok(())
     }
 
     /// Encrypts `payload` for the established peer at `vpn_addr` and sends
@@ -756,5 +1012,170 @@ mod tests {
         let draws: Vec<u32> = (0..64).map(|_| rand_index()).collect();
         assert!(draws.iter().any(|i| i & 0x8000_0000 != 0));
         assert!(draws.iter().any(|i| i & 0x8000_0000 == 0));
+    }
+
+    async fn test_session() -> Session {
+        Session::new(SessionConfig {
+            ca_cert_pem: include_bytes!("../tests/fixtures/ca.crt").to_vec(),
+            host_cert_pem: include_bytes!("../tests/fixtures/host-a.crt").to_vec(),
+            host_key_pem: include_bytes!("../tests/fixtures/host-a.key").to_vec(),
+            cipher: Cipher::AesGcm,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            lighthouses: vec![],
+            static_hosts: vec![],
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn assert_waiting<F: std::future::Future>(future: std::pin::Pin<&mut F>) {
+        tokio::select! {
+            biased;
+            _ = future => panic!("expected a lookup to be pending"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lookups_share_results_and_retire_cancelled_and_expired_entries() {
+        let session = test_session().await;
+        let peer = "10.100.0.9".parse().unwrap();
+        let unknown = "10.100.0.10".parse().unwrap();
+        let lighthouse = "10.100.0.20".parse().unwrap();
+        let candidate = "127.0.0.1:12345".parse().unwrap();
+        let request_time = Instant::now();
+        assert!(matches!(
+            session.resolve(peer).await,
+            Err(Error::PeerUnreachable(_))
+        ));
+        assert_eq!(Instant::now(), request_time);
+        session.inner.lock().await.lighthouses.push(lighthouse);
+
+        let mut first = Box::pin(session.resolve(peer));
+        let mut second = Box::pin(session.resolve(peer));
+        let mut third = Box::pin(session.resolve(peer));
+        assert_waiting(first.as_mut()).await;
+        assert_waiting(second.as_mut()).await;
+        assert_waiting(third.as_mut()).await;
+        {
+            let inner = session.inner.lock().await;
+            assert_eq!(inner.lighthouse_waiters[&peer].result.receiver_count(), 3);
+        }
+        drop(first);
+        let reply = lighthouse::host_update_notification(peer, &[candidate]).encode_to_vec();
+        handle_lighthouse(&mut *session.inner.lock().await, &reply);
+        assert_eq!(second.await.unwrap().as_ref(), &[candidate]);
+        assert_eq!(third.await.unwrap().as_ref(), &[candidate]);
+
+        let mut cancelled = Box::pin(session.resolve(unknown));
+        assert_waiting(cancelled.as_mut()).await;
+        drop(cancelled);
+        maintain(&mut *session.inner.lock().await);
+        assert!(
+            !session
+                .inner
+                .lock()
+                .await
+                .lighthouse_waiters
+                .contains_key(&unknown)
+        );
+
+        let mut expired = Box::pin(session.resolve(unknown));
+        assert_waiting(expired.as_mut()).await;
+        tokio::time::advance(LOOKUP_TIMEOUT).await;
+        assert!(matches!(expired.await, Err(Error::PeerUnreachable(_))));
+        maintain(&mut *session.inner.lock().await);
+        assert!(
+            !session
+                .inner
+                .lock()
+                .await
+                .lighthouse_waiters
+                .contains_key(&unknown)
+        );
+
+        let mut retry = Box::pin(session.resolve(unknown));
+        assert_waiting(retry.as_mut()).await;
+        let late_reply =
+            lighthouse::host_update_notification(unknown, &[candidate]).encode_to_vec();
+        handle_lighthouse(&mut *session.inner.lock().await, &late_reply);
+        assert_eq!(retry.await.unwrap().as_ref(), &[candidate]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timing_out_with_discovered_candidates_allows_a_fresh_lookup() {
+        let session = test_session().await;
+        let peer = "10.100.0.9".parse().unwrap();
+        let lighthouse = "10.100.0.20".parse().unwrap();
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let candidate = silent.local_addr().unwrap();
+        {
+            let mut inner = session.inner.lock().await;
+            inner.lighthouses.push(lighthouse);
+            inner.discovered_addrs.insert(peer, Arc::from([candidate]));
+        }
+        assert!(matches!(
+            session.connect(peer).await,
+            Err(Error::Timeout("handshake"))
+        ));
+        let mut retry = Box::pin(session.resolve(peer));
+        assert_waiting(retry.as_mut()).await;
+        assert!(
+            session
+                .inner
+                .lock()
+                .await
+                .lighthouse_waiters
+                .contains_key(&peer)
+        );
+    }
+
+    #[tokio::test]
+    async fn full_data_inbox_drops_packets_and_recovers_after_drain() {
+        let session = test_session().await;
+        let peer = "10.100.0.2".parse().unwrap();
+        let mut inner = session.inner.lock().await;
+        let key = [1; 32];
+        let cert = inner.host_cert.clone();
+        inner.peers_by_index.insert(
+            1,
+            PeerState::Established(Box::new(Established {
+                transport: Transport::new(Cipher::AesGcm, key, key),
+                remote: "127.0.0.1:12345".parse().unwrap(),
+                liveness: None,
+                vpn_addr: peer,
+                cert,
+                handshake_reply: None,
+                remote_index: 1,
+            })),
+        );
+        let mut sender = Transport::new(Cipher::AesGcm, key, key);
+        let mut deliver = |inner: &mut Inner, payload: &[u8]| {
+            let header = Header {
+                version: header::VERSION,
+                type_: header::message_type::MESSAGE,
+                subtype: 0,
+                remote_index: 1,
+                message_counter: sender.next_counter(),
+            };
+            let mut aad = [0; header::LEN];
+            header.encode(&mut aad);
+            let mut out = [0; 64];
+            let length = sender
+                .encrypt(header.message_counter, &aad, payload, &mut out)
+                .unwrap();
+            handle_encrypted(inner, &header, &aad, &out[..length]);
+        };
+        for _ in 0..INBOX_CAPACITY + 5 {
+            deliver(&mut inner, b"accepted");
+        }
+        assert_eq!(session.inbox_dropped(), 5);
+        drop(inner);
+
+        for _ in 0..INBOX_CAPACITY {
+            assert_eq!(session.recv().await.unwrap(), (peer, b"accepted".to_vec()));
+        }
+        deliver(&mut *session.inner.lock().await, b"recovered");
+        assert_eq!(session.recv().await.unwrap(), (peer, b"recovered".to_vec()));
     }
 }

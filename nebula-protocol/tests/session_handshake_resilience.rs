@@ -169,3 +169,70 @@ async fn reply_with_the_wrong_subtype_is_ignored() {
     let (connected, ()) = tokio::join!(a.connect(B_VPN), drive);
     connected.expect("the right-subtype reply should complete the handshake");
 }
+
+async fn connects_despite_one_lost_handshake_packet(drop_reply: bool) {
+    let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    let config = |host: &str, static_hosts| SessionConfig {
+        ca_cert_pem: fixture("ca.crt"),
+        host_cert_pem: fixture(&format!("{host}.crt")),
+        host_key_pem: fixture(&format!("{host}.key")),
+        cipher: Cipher::AesGcm,
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        lighthouses: vec![],
+        static_hosts,
+    };
+    let a_ip = "10.100.0.1".parse().unwrap();
+    let b = Session::new(config("host-b", vec![])).await.unwrap();
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let a = Session::new(config(
+        "host-a",
+        vec![(B_VPN, silent.local_addr().unwrap()), (B_VPN, proxy_addr)],
+    ))
+    .await
+    .unwrap();
+    let a_addr = a.local_addr().unwrap();
+    let b_addr = b.local_addr().unwrap();
+    let mut proxy_task = tokio::spawn(async move {
+        let mut packet = [0; 2048];
+        let mut dropped: Option<Vec<u8>> = None;
+        loop {
+            let (len, from) = proxy.recv_from(&mut packet).await.unwrap();
+            let handshake =
+                Header::parse(&packet[..len]).unwrap().type_ == header::message_type::HANDSHAKE;
+            if handshake && (from == b_addr) == drop_reply {
+                if let Some(original) = &dropped {
+                    assert_eq!(&packet[..len], original.as_slice());
+                } else {
+                    dropped = Some(packet[..len].to_vec());
+                    continue;
+                }
+            }
+            let dest = if from == a_addr { b_addr } else { a_addr };
+            proxy.send_to(&packet[..len], dest).await.unwrap();
+        }
+    });
+
+    let exchange = tokio::time::timeout(Duration::from_secs(4), async {
+        a.connect(B_VPN).await.unwrap();
+        a.send(B_VPN, b"ping").await.unwrap();
+        assert_eq!(b.recv().await.unwrap(), (a_ip, b"ping".to_vec()));
+        b.send(a_ip, b"pong").await.unwrap();
+        assert_eq!(a.recv().await.unwrap(), (B_VPN, b"pong".to_vec()));
+    });
+    tokio::select! {
+        result = exchange => result.unwrap(),
+        stopped = &mut proxy_task => panic!("proxy stopped: {stopped:?}"),
+    }
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn lost_request_and_unreachable_first_candidate_are_retried() {
+    connects_despite_one_lost_handshake_packet(false).await;
+}
+
+#[tokio::test]
+async fn lost_reply_is_retransmitted_with_the_original_keys() {
+    connects_despite_one_lost_handshake_packet(true).await;
+}
