@@ -14,12 +14,12 @@ use crate::error::Error;
 const CLASS_CONSTRUCTED: u8 = 0x20;
 const CLASS_CONTEXT: u8 = 0x80;
 
-const TAG_CERT_DETAILS: u8 = 0 | CLASS_CONSTRUCTED | CLASS_CONTEXT; // 0xA0
+const TAG_CERT_DETAILS: u8 = CLASS_CONSTRUCTED | CLASS_CONTEXT; // 0xA0
 const TAG_CERT_CURVE: u8 = 1 | CLASS_CONTEXT; // 0x81
 const TAG_CERT_PUBLIC_KEY: u8 = 2 | CLASS_CONTEXT; // 0x82
 const TAG_CERT_SIGNATURE: u8 = 3 | CLASS_CONTEXT; // 0x83
 
-const TAG_DETAILS_NAME: u8 = 0 | CLASS_CONTEXT; // 0x80
+const TAG_DETAILS_NAME: u8 = CLASS_CONTEXT; // 0x80
 const TAG_DETAILS_NETWORKS: u8 = 1 | CLASS_CONSTRUCTED | CLASS_CONTEXT; // 0xA1
 const TAG_DETAILS_UNSAFE_NETWORKS: u8 = 2 | CLASS_CONSTRUCTED | CLASS_CONTEXT; // 0xA2
 const TAG_DETAILS_GROUPS: u8 = 3 | CLASS_CONSTRUCTED | CLASS_CONTEXT; // 0xA3
@@ -472,7 +472,7 @@ mod tests {
         let cert = Certificate::decode(&der).unwrap();
         let manifest = fixture_json();
         assert_eq!(cert.details.name, manifest["ca"]["name"]);
-        assert_eq!(cert.details.is_ca, true);
+        assert!(cert.details.is_ca);
         assert_eq!(
             cert.details.not_before,
             manifest["ca"]["not_before"].as_i64().unwrap()
