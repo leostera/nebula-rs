@@ -15,7 +15,9 @@ use nebula_protocol::handshake::Cipher;
 use nebula_protocol::session::{Session, SessionConfig};
 
 use ipnet::IpNet;
-use nebula_listener::{Listener, ListenerConfig};
+use nebula_listener::{
+    Listener, ListenerConfig, MAX_PENDING_DESTINATIONS, MAX_PENDING_PACKETS_PER_DESTINATION,
+};
 
 fn fixture(name: &str) -> Vec<u8> {
     // Reuse nebula-protocol's committed test certs.
@@ -194,7 +196,10 @@ async fn packet_injected_into_node_a_tun_arrives_on_node_b_tun() {
 /// stall the loop's single sequential queue and head-of-line-block real
 /// traffic sitting right behind it.
 #[tokio::test]
-async fn multicast_destined_packets_do_not_block_real_traffic() {
+async fn unreachable_and_multicast_packets_do_not_block_established_peers() {
+    let unreachable = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let unreachable_addr = unreachable.local_addr().unwrap();
+    let unreachable_vpn = |index| Ipv4Addr::new(10, 100, 0, 3 + index as u8);
     let ca = fixture("ca.crt");
     let a_vpn = IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1));
     let a_assigned: Vec<IpNet> = vec!["10.100.0.1/16".parse().unwrap()];
@@ -207,7 +212,9 @@ async fn multicast_destined_packets_do_not_block_real_traffic() {
         cipher: Cipher::AesGcm,
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         lighthouses: vec![],
-        static_hosts: vec![],
+        static_hosts: (0..=MAX_PENDING_DESTINATIONS)
+            .map(|index| (unreachable_vpn(index).into(), unreachable_addr))
+            .collect(),
     })
     .await
     .unwrap();
@@ -257,16 +264,28 @@ async fn multicast_destined_packets_do_not_block_real_traffic() {
     )
     .unwrap();
 
+    let stats = a_listener.stats();
     tokio::spawn(async move { a_listener.run().await });
     tokio::spawn(async move { b_listener.run().await });
 
-    // A bogus multicast-destined packet, then a real one right behind it.
+    // Multicast and a silent unicast peer precede the established destination.
     a_tun_test
         .send(&udp_packet(
             Ipv4Addr::new(10, 100, 0, 1),
             Ipv4Addr::new(224, 0, 0, 251),
         ))
         .unwrap();
+    let a_ip = Ipv4Addr::new(10, 100, 0, 1);
+    for _ in 0..=MAX_PENDING_PACKETS_PER_DESTINATION {
+        a_tun_test
+            .send(&udp_packet(a_ip, unreachable_vpn(0)))
+            .unwrap();
+    }
+    for index in 1..=MAX_PENDING_DESTINATIONS {
+        a_tun_test
+            .send(&udp_packet(a_ip, unreachable_vpn(index)))
+            .unwrap();
+    }
     a_tun_test
         .send(&udp_packet(
             Ipv4Addr::new(10, 100, 0, 1),
@@ -287,6 +306,8 @@ async fn multicast_destined_packets_do_not_block_real_traffic() {
     let (len, buf) = n;
     assert!(len >= 28);
     assert_eq!(&buf[16..20], &[10, 100, 0, 2]);
+    assert_eq!(stats.outbound_queue_drops(), 2);
+    assert_eq!(stats.outbound_connect_drops(), 0);
 }
 
 #[tokio::test]
@@ -339,4 +360,47 @@ async fn aborting_run_releases_the_tun_fd() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn device_write_failure_terminates_the_listener() {
+    let a_ip = Ipv4Addr::new(10, 100, 0, 1);
+    let b_ip = Ipv4Addr::new(10, 100, 0, 2);
+    let cfg = |host: &str, static_hosts| SessionConfig {
+        ca_cert_pem: fixture("ca.crt"),
+        host_cert_pem: fixture(&format!("{host}.crt")),
+        host_key_pem: fixture(&format!("{host}.key")),
+        cipher: Cipher::AesGcm,
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        lighthouses: vec![],
+        static_hosts,
+    };
+    let a = Session::new(cfg("host-a", vec![])).await.unwrap();
+    let b = Session::new(cfg("host-b", vec![(a_ip.into(), a.local_addr().unwrap())]))
+        .await
+        .unwrap();
+    b.connect(a_ip.into()).await.unwrap();
+
+    let (fd, device_peer) = fake_tun();
+    let assigned = vec!["10.100.0.1/16".parse().unwrap()];
+    let listener = Listener::new(
+        ListenerConfig {
+            firewall_rules: allow_any(assigned.clone()),
+            firewall_options: fw_options(),
+            assigned_networks: assigned,
+            unsafe_networks: vec![],
+            ca_name: String::new(),
+            ca_sha: String::new(),
+        },
+        a,
+        fd,
+    )
+    .unwrap();
+    drop(device_peer);
+    b.send(a_ip.into(), &udp_packet(b_ip, a_ip)).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(1), listener.run())
+        .await
+        .expect("terminal device error should stop forwarding")
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
 }

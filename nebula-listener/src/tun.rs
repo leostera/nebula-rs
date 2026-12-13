@@ -76,19 +76,19 @@ fn sockaddr_in_v4(addr: std::net::Ipv4Addr) -> libc::sockaddr_in {
 }
 
 pub fn create(name: &str, addr: IpNet, mtu: u32) -> io::Result<OwnedFd> {
-    // Open the tun clone device and register the interface.
-    let tun_raw = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR) };
-    if tun_raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let tun = unsafe { OwnedFd::from_raw_fd(tun_raw) };
-
     let mut ifr = IfReqShort {
         name: [0; 16],
         data: IFF_TUN | IFF_NO_PI,
         _pad: [0; 22],
     };
     write_name(&mut ifr.name, name)?;
+
+    // Open the tun clone device and register the interface.
+    let tun_raw = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR) };
+    if tun_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let tun = unsafe { OwnedFd::from_raw_fd(tun_raw) };
     if unsafe { libc::ioctl(tun_raw, TUNSETIFF, &mut ifr as *mut _) } < 0 {
         return Err(io::Error::last_os_error());
     }

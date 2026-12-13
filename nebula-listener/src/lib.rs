@@ -15,4 +15,7 @@ mod listener;
 pub mod packet;
 pub mod tun;
 
-pub use listener::{Listener, ListenerConfig};
+pub use listener::{
+    Listener, ListenerConfig, ListenerStats, MAX_PENDING_DESTINATIONS,
+    MAX_PENDING_PACKETS_PER_DESTINATION,
+};

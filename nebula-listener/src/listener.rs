@@ -1,14 +1,18 @@
 //! The `Listener` core: owns a tun fd and an encrypted `Session`, and runs
 //! the two firewall-gated forwarding tasks (tun→mesh, mesh→tun).
 
+use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ipnet::IpNet;
 use nebula_firewall::{Firewall, FirewallOptions, RuleSet};
 use nebula_protocol::session::Session;
 use tokio::io::unix::AsyncFd;
+use tokio::task::JoinSet;
 
 use crate::{identity, packet};
 
@@ -31,6 +35,36 @@ struct Shared {
     ca_name: String,
     ca_sha: String,
     tun: AsyncFd<OwnedFd>,
+    stats: Arc<ListenerStats>,
+}
+
+/// Maximum number of destinations that can queue packets while connecting.
+pub const MAX_PENDING_DESTINATIONS: usize = 32;
+/// Maximum number of packets queued behind one connection attempt.
+pub const MAX_PENDING_PACKETS_PER_DESTINATION: usize = 16;
+
+#[derive(Default)]
+pub struct ListenerStats {
+    outbound_queue_drops: AtomicU64,
+    outbound_connect_drops: AtomicU64,
+    outbound_send_drops: AtomicU64,
+}
+
+impl ListenerStats {
+    /// Packets dropped because a destination or packet limit was reached.
+    pub fn outbound_queue_drops(&self) -> u64 {
+        self.outbound_queue_drops.load(Ordering::Relaxed)
+    }
+
+    /// Queued packets dropped because their tunnel could not be established.
+    pub fn outbound_connect_drops(&self) -> u64 {
+        self.outbound_connect_drops.load(Ordering::Relaxed)
+    }
+
+    /// Allowed packets dropped after an unsuccessful UDP send.
+    pub fn outbound_send_drops(&self) -> u64 {
+        self.outbound_send_drops.load(Ordering::Relaxed)
+    }
 }
 
 pub struct Listener {
@@ -60,8 +94,14 @@ impl Listener {
                 ca_name: config.ca_name,
                 ca_sha: config.ca_sha,
                 tun,
+                stats: Arc::default(),
             }),
         })
+    }
+
+    /// Returns counters that can be read while the listener is running.
+    pub fn stats(&self) -> Arc<ListenerStats> {
+        Arc::clone(&self.shared.stats)
     }
 
     /// Runs both forwarding directions until one of them errors. The tasks
@@ -114,6 +154,7 @@ async fn read_fd(afd: &AsyncFd<OwnedFd>, buf: &mut [u8]) -> io::Result<usize> {
                 Ok(n as usize)
             }
         }) {
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
             Ok(result) => return result,
             Err(_would_block) => continue,
         }
@@ -132,6 +173,7 @@ async fn write_fd(afd: &AsyncFd<OwnedFd>, buf: &[u8]) -> io::Result<usize> {
                 Ok(n as usize)
             }
         }) {
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
             Ok(result) => return result,
             Err(_would_block) => continue,
         }
@@ -142,45 +184,94 @@ async fn write_fd(afd: &AsyncFd<OwnedFd>, buf: &[u8]) -> io::Result<usize> {
 /// send it to the destination peer over the encrypted tunnel.
 async fn tun_to_mesh(shared: Arc<Shared>) -> io::Result<()> {
     let mut buf = vec![0u8; 65535];
+    let mut pending = HashMap::<IpAddr, Vec<Vec<u8>>>::new();
+    let mut attempts = JoinSet::new();
     loop {
-        let n = read_fd(&shared.tun, &mut buf).await?;
+        let n = tokio::select! {
+            // Collect finished attempts even while the device is busy.
+            biased;
+            Some(result) = attempts.join_next(), if !attempts.is_empty() => {
+                let (dst, connected) = result.map_err(io::Error::other)?;
+                if let Some(packets) = pending.remove(&dst) {
+                    if connected {
+                        for bytes in packets {
+                            if let Some(packet) = packet::parse(&bytes, false) {
+                                forward_outbound(&shared, dst, packet, &bytes).await;
+                            }
+                        }
+                    } else {
+                        shared.stats.outbound_connect_drops.fetch_add(packets.len() as u64, Ordering::Relaxed);
+                    }
+                }
+                continue;
+            }
+            result = read_fd(&shared.tun, &mut buf) => result?,
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "device closed",
+            ));
+        }
         let raw = &buf[..n];
         let Some(fw_pkt) = packet::parse(raw, false) else {
             continue;
         };
-        let dst = fw_pkt.remote_addr; // outbound: remote == destination vpn addr
-
-        // Ensure a tunnel exists before we can look the peer up. Multicast
-        // destinations (IPv6 router solicitation, mDNS, ...) are kernel
-        // housekeeping traffic a real tun interface emits on its own and
-        // never have a mesh peer — skip them rather than paying `connect`'s
-        // multi-second handshake timeout, which would otherwise stall this
-        // single sequential loop and head-of-line-block real traffic.
-        if shared.session.peer_info(dst).await.is_none() {
-            if dst.is_multicast() {
-                continue;
-            }
-            if shared.session.connect(dst).await.is_err() {
-                continue;
-            }
-        }
-        let Some(info) = shared.session.peer_info(dst).await else {
+        let dst = fw_pkt.remote_addr;
+        if dst.is_multicast() {
             continue;
-        };
-        let peer = identity::peer_identity(&info, &shared.ca_name, &shared.ca_sha);
-        if shared.firewall.evaluate(fw_pkt, false, &peer).is_ok() {
-            let _ = shared.session.send(dst, raw).await;
+        }
+        if let Some(packets) = pending.get_mut(&dst) {
+            if packets.len() < MAX_PENDING_PACKETS_PER_DESTINATION {
+                packets.push(raw.to_vec());
+            } else {
+                shared
+                    .stats
+                    .outbound_queue_drops
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        } else if !forward_outbound(&shared, dst, fw_pkt, raw).await {
+            if pending.len() == MAX_PENDING_DESTINATIONS {
+                shared
+                    .stats
+                    .outbound_queue_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            pending.insert(dst, vec![raw.to_vec()]);
+            let shared = Arc::clone(&shared);
+            attempts.spawn(async move { (dst, shared.session.connect(dst).await.is_ok()) });
         }
     }
+}
+
+/// Returns false when the destination still needs a tunnel.
+async fn forward_outbound(
+    shared: &Shared,
+    dst: IpAddr,
+    packet: nebula_firewall::Packet,
+    bytes: &[u8],
+) -> bool {
+    let Some(info) = shared.session.peer_info(dst).await else {
+        return false;
+    };
+    let peer = identity::peer_identity(&info, &shared.ca_name, &shared.ca_sha);
+    if shared.firewall.evaluate(packet, false, &peer).is_ok()
+        && shared.session.try_send(dst, bytes).await.is_err()
+    {
+        shared
+            .stats
+            .outbound_send_drops
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    true
 }
 
 /// mesh → tun: decrypt an IP packet from a peer, firewall it inbound, and
 /// write it to the tun so the local kernel handles it.
 async fn mesh_to_tun(shared: Arc<Shared>) -> io::Result<()> {
     loop {
-        let Ok((src, bytes)) = shared.session.recv().await else {
-            return Ok(()); // session closed
-        };
+        let (src, bytes) = shared.session.recv().await.map_err(io::Error::other)?;
         let Some(fw_pkt) = packet::parse(&bytes, true) else {
             continue;
         };
@@ -188,8 +279,13 @@ async fn mesh_to_tun(shared: Arc<Shared>) -> io::Result<()> {
             continue;
         };
         let peer = identity::peer_identity(&info, &shared.ca_name, &shared.ca_sha);
-        if shared.firewall.evaluate(fw_pkt, true, &peer).is_ok() {
-            let _ = write_fd(&shared.tun, &bytes).await;
+        if shared.firewall.evaluate(fw_pkt, true, &peer).is_ok()
+            && write_fd(&shared.tun, &bytes).await? != bytes.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "partial device write",
+            ));
         }
     }
 }
