@@ -408,3 +408,54 @@ fn go_release_ephyra_matches_generated_firewall_policies() {
     println!("{report}");
     report.assert_passed();
 }
+
+#[derive(Clone, Debug, Arbitrary)]
+struct Sequence {
+    policy: Policy,
+    #[ephyra(gen = gens::vec(any::<Flow>()).len(1..=3))]
+    flows: Vec<Flow>,
+    /// Packets in order, as a flow (wrapped at the flow count) and a
+    /// direction. The same tuple in the other direction is a reply, which
+    /// conntrack admits once the first direction has been allowed.
+    #[ephyra(gen = gens::vec((gens::int(0..=2usize), gens::bool())).len(1..=10))]
+    steps: Vec<(usize, bool)>,
+}
+
+#[test]
+#[ignore = "requires the upstream Go oracle built by release.sh"]
+fn go_release_ephyra_matches_stateful_firewall_sequences() {
+    let mut oracle = oracle();
+    let config = Config::default()
+        .name("go_release_firewall_sequence")
+        .seed(1120)
+        .tests(1024);
+    let report = check(&config, any::<Sequence>(), |sequence| {
+        let built = build(&sequence.policy, &sequence.flows[0]);
+        let mut steps = Vec::new();
+        let mut rust = Vec::new();
+        let mut by_conntrack = false;
+        for &(flow, incoming) in &sequence.steps {
+            let flow = &sequence.flows[flow % sequence.flows.len()];
+            let packet = built.network.packet(sequence.policy.ipv6, flow);
+            let result = decision(built.firewall.evaluate(packet, incoming, &built.peer));
+            // A fresh firewall shows what the rules alone decide.
+            let fresh = build(&sequence.policy, &sequence.flows[0]);
+            by_conntrack |= result == "allow"
+                && fresh
+                    .firewall
+                    .evaluate(packet, incoming, &fresh.peer)
+                    .is_err();
+            steps.push(json!({"Packet": wire_packet(&packet), "Incoming": incoming}));
+            rust.push(result);
+        }
+        classify(sequence.policy.ipv6, "IPv6");
+        classify(by_conntrack, "allowed only by conntrack");
+        classify(rust.contains(&"allow"), "some allowed");
+        let mut query = built.policy;
+        query["Steps"] = json!(steps);
+        assert_eq!(oracle.query(query), json!(rust));
+    });
+    oracle.finish();
+    println!("{report}");
+    report.assert_passed();
+}
