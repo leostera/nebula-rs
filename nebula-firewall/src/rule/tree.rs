@@ -111,6 +111,14 @@ pub(crate) fn port_table_matches(
     incoming: bool,
     remote: &PeerIdentity,
 ) -> bool {
+    // Go's firewallPort.match reuses ICMP identifiers as conntrack "ports"
+    // but never filters on them, fragments included: an ICMP packet only
+    // consults the PortAny table, even under an any-protocol rule.
+    if matches!(packet.protocol, Protocol::Icmp | Protocol::IcmpV6) {
+        return table
+            .get(&PORT_ANY)
+            .is_some_and(|ca| ca.matches(packet, remote));
+    }
     let port = if packet.fragment {
         PORT_FRAGMENT
     } else if incoming {

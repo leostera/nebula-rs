@@ -427,3 +427,53 @@ fn drop_enforce_ip_match_over_ipv6() {
         "another address inside the /8 is not routable"
     );
 }
+
+#[test]
+fn any_protocol_fragment_rule_does_not_match_icmp() {
+    let ipv4 = "10.0.0.1/24".parse().unwrap();
+    let ipv6 = "fd00::1/64".parse().unwrap();
+    let assigned = vec![ipv4, ipv6];
+    let mut builder = RuleSetBuilder::new(assigned.clone(), false, false);
+    builder
+        .add_rule(
+            true,
+            Protocol::Any,
+            PortSpec::Fragment,
+            vec![],
+            Some("any".into()),
+            None,
+            LocalCidrSpec::Unset,
+            None,
+            None,
+        )
+        .unwrap();
+    let fw = Firewall::new(builder.build(), options(), assigned, vec![]);
+    let peer = PeerIdentity {
+        vpn_networks: vec![
+            "10.0.0.2/32".parse().unwrap(),
+            "fd00::2/128".parse().unwrap(),
+        ],
+        ..Default::default()
+    };
+    for (local, remote, icmp) in [
+        ("10.0.0.1", "10.0.0.2", Protocol::Icmp),
+        ("fd00::1", "fd00::2", Protocol::IcmpV6),
+    ] {
+        let fragment = Packet {
+            fragment: true,
+            ..packet(local, remote, 0, 0)
+        };
+        assert!(fw.evaluate(fragment, true, &peer).is_ok());
+        assert_eq!(
+            fw.evaluate(
+                Packet {
+                    protocol: icmp,
+                    ..fragment
+                },
+                true,
+                &peer
+            ),
+            Err(nebula_firewall::DropReason::NoMatchingRule),
+        );
+    }
+}
