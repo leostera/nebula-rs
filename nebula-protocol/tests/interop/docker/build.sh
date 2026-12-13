@@ -3,7 +3,7 @@ set -e -x
 
 # The upstream release these tests prove interop against. Bump this and the
 # module docs in tests/interop_*.rs together.
-NEBULA_VERSION="${NEBULA_VERSION:-v1.11.0}"
+NEBULA_VERSION="${NEBULA_VERSION:-v1.12.0}"
 VENDORED_NEBULA="${VENDORED_NEBULA:-/tmp/github.com/slackhq/nebula@$NEBULA_VERSION}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CIPHER="${CIPHER:-aes}"

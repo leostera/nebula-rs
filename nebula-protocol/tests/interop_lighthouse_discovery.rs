@@ -3,15 +3,9 @@
 //! through lighthouse registration/query, with no static knowledge of the
 //! session's address on the Go side.
 //!
-//! `interop_aes`/`interop_chachapoly` never exercise this: they pin every
-//! peer's address statically via `static_hosts` and always have the Rust
-//! side initiate outward. That gap let a real protocol bug — nebula-protocol
-//! sent lighthouse registration/query traffic as *plaintext*, which real
-//! nebula silently drops without ever logging receipt — go undetected. This
-//! test fails the same way that bug did: `host2.yml` (see `genconfig.sh`)
-//! has no `static_host_map` entry for the rust-peer, so `ping` can only
-//! succeed if host2 actually queried the real lighthouse for 10.100.0.3 and
-//! got back the address this session registered. Requires Docker.
+//! This covers Go-initiated discovery, complementing the local tests where
+//! Rust clients query a Go lighthouse. An earlier plaintext registration
+//! bug went undetected until this test exercised a real Go peer.
 //!
 //! Run with: cargo test --test interop_lighthouse_discovery -- --ignored --nocapture
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -21,49 +15,9 @@ use std::time::Duration;
 use nebula_protocol::handshake::Cipher;
 use nebula_protocol::session::{Session, SessionConfig};
 
-fn checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-    }
-    if let [last] = chunks.remainder() {
-        sum += (*last as u32) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-/// Builds a valid ICMP echo reply for `request` (a full IP+ICMP echo
-/// request, as delivered by `Session::recv`), preserving the original's
-/// identifier/sequence/payload verbatim — real `ping` validates these match
-/// before it counts a reply.
-fn build_icmp_echo_reply(request: &[u8], reply_src: Ipv4Addr, reply_dst: Ipv4Addr) -> Vec<u8> {
-    let mut icmp = request[20..].to_vec();
-    icmp[0] = 0; // type: echo reply
-    icmp[2] = 0;
-    icmp[3] = 0; // checksum placeholder
-    let cksum = checksum(&icmp);
-    icmp[2..4].copy_from_slice(&cksum.to_be_bytes());
-
-    let total_len = 20 + icmp.len();
-    let mut ip = vec![0x45, 0x00];
-    ip.extend_from_slice(&(total_len as u16).to_be_bytes());
-    ip.extend_from_slice(&[0x00, 0x00]); // identification
-    ip.extend_from_slice(&[0x40, 0x00]); // flags/fragment offset: don't fragment
-    ip.push(64); // TTL
-    ip.push(1); // protocol = ICMP
-    ip.extend_from_slice(&[0x00, 0x00]); // header checksum placeholder
-    ip.extend_from_slice(&reply_src.octets());
-    ip.extend_from_slice(&reply_dst.octets());
-    let ip_cksum = checksum(&ip);
-    ip[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
-
-    ip.extend_from_slice(&icmp);
-    ip
-}
+#[path = "interop/icmp.rs"]
+pub mod icmp;
+use icmp::build_icmp_echo_reply;
 
 #[tokio::test]
 #[ignore]
