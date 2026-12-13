@@ -7,12 +7,13 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use std::net::IpAddr;
 
-use crate::cert::der::{Certificate, Curve, Details, Network, encode_details};
+use crate::cert::der::{
+    self, Certificate, Curve, Details, Network, encode_details, family_bits, show,
+};
 use crate::cert::pem;
 use crate::error::Error;
 
-/// Go's `MaxNameLength` (cert_v2.go): longer names don't parse.
-pub const MAX_NAME_LEN: usize = 253;
+pub use crate::cert::der::MAX_NAME_LEN;
 
 /// A nebula CA's Ed25519 signing key.
 pub struct CaKey(SigningKey);
@@ -80,11 +81,6 @@ impl CaKey {
     }
 }
 
-/// Address bits for the network's family.
-fn family_bits(n: &Network) -> u8 {
-    if n.addr.is_ipv4() { 32 } else { 128 }
-}
-
 /// Go's `signingNetwork.Contains(cert.Addr()) && signing.Bits() <= cert.Bits()`.
 fn contains(outer: &Network, inner: &Network) -> bool {
     let (o, i) = match (outer.addr, inner.addr) {
@@ -97,10 +93,6 @@ fn contains(outer: &Network, inner: &Network) -> bool {
     }
     let shift = u32::from(family_bits(outer) - outer.prefix_len);
     shift >= 128 || o >> shift == i >> shift
-}
-
-fn show(n: &Network) -> String {
-    format!("{}/{}", n.addr, n.prefix_len)
 }
 
 /// `checkCAConstraints` (cert/ca_pool.go).
@@ -143,75 +135,17 @@ fn check_ca_constraints(ca: &Certificate, d: &Details) -> Result<(), Error> {
     Ok(())
 }
 
-/// Sorts `nets` the way Go's `comparePrefix` does (IPv4 before IPv6, then
-/// address, then prefix length) and rejects duplicates.
-fn canonicalize(nets: &mut [Network]) -> Result<(), Error> {
-    nets.sort_by_key(|n| (n.addr, n.prefix_len));
-    match nets.windows(2).find(|w| w[0] == w[1]) {
-        Some(w) => Err(Error::CertSign(format!(
-            "duplicate network detected: {}",
-            show(&w[1])
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// `certificateV2.validate` for a host cert, plus the name bounds Go's
-/// decoder enforces and the 32-byte X25519 key.
+/// Go's validation, plus the 32-byte X25519 key a host certificate needs
+/// for the handshake.
 fn validate(d: &mut Details, public_key: &[u8]) -> Result<(), Error> {
-    let fail = |m: String| Err(Error::CertSign(m));
-    if d.name.is_empty() || d.name.len() > MAX_NAME_LEN {
-        return fail(format!(
-            "name must be 1-{MAX_NAME_LEN} bytes, got {}",
-            d.name.len()
-        ));
-    }
+    der::validate(d, public_key).map_err(Error::CertSign)?;
     if public_key.len() != 32 {
-        return fail(format!(
+        return Err(Error::CertSign(format!(
             "public key must be 32 bytes (X25519), got {}",
             public_key.len()
-        ));
+        )));
     }
-    if d.networks.is_empty() {
-        return fail("non-CA certificate must contain at least 1 network".into());
-    }
-    for n in &d.networks {
-        if n.prefix_len > family_bits(n) {
-            return fail(format!("invalid network: {}", show(n)));
-        }
-        if n.addr.is_unspecified() {
-            return fail(format!(
-                "non-CA certificates must not use the zero address as a network: {}",
-                show(n)
-            ));
-        }
-        if let IpAddr::V6(a) = n.addr
-            && a.to_ipv4_mapped().is_some()
-        {
-            return fail(format!("4in6 networks are not allowed: {}", show(n)));
-        }
-    }
-    canonicalize(&mut d.networks)?;
-    let has_v4 = d.networks.iter().any(|n| n.addr.is_ipv4());
-    let has_v6 = d.networks.iter().any(|n| n.addr.is_ipv6());
-    for n in &d.unsafe_networks {
-        if n.prefix_len > family_bits(n) {
-            return fail(format!("invalid unsafe network: {}", show(n)));
-        }
-        if n.addr.is_ipv6() && !has_v6 {
-            return fail(format!(
-                "IPv6 unsafe networks require an IPv6 address assignment: {}",
-                show(n)
-            ));
-        }
-        if n.addr.is_ipv4() && !has_v4 {
-            return fail(format!(
-                "IPv4 unsafe networks require an IPv4 address assignment: {}",
-                show(n)
-            ));
-        }
-    }
-    canonicalize(&mut d.unsafe_networks)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -398,6 +332,14 @@ mod tests {
         let mut d = details();
         d.name = String::new();
         rejected(&ca(), d, &[7u8; 32], "name");
+    }
+
+    /// Nebula v1.12.0 refuses an empty group, which its decoder rejects.
+    #[test]
+    fn groups_may_not_be_empty() {
+        let mut d = details();
+        d.groups = vec!["ops".into(), String::new()];
+        rejected(&ca(), d, &[7u8; 32], "groups may not be empty");
     }
 
     #[test]

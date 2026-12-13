@@ -9,6 +9,8 @@
 //! small dedicated codec is both simpler and easier to audit against the
 //! Go source directly.
 
+use std::net::IpAddr;
+
 use crate::error::Error;
 
 const CLASS_CONSTRUCTED: u8 = 0x20;
@@ -243,6 +245,89 @@ pub struct Details {
     pub issuer: Vec<u8>,
 }
 
+/// Go's `MaxNameLength` (cert_v2.go).
+pub const MAX_NAME_LEN: usize = 253;
+
+pub(crate) fn family_bits(n: &Network) -> u8 {
+    if n.addr.is_ipv4() { 32 } else { 128 }
+}
+
+pub(crate) fn show(n: &Network) -> String {
+    format!("{}/{}", n.addr, n.prefix_len)
+}
+
+/// Sorts `nets` the way Go's `comparePrefix` does (IPv4 before IPv6, then
+/// address, then prefix length) and rejects duplicates.
+fn canonicalize(nets: &mut [Network]) -> Result<(), String> {
+    nets.sort_by_key(|n| (n.addr, n.prefix_len));
+    match nets.windows(2).find(|w| w[0] == w[1]) {
+        Some(w) => Err(format!("duplicate network detected: {}", show(&w[1]))),
+        None => Ok(()),
+    }
+}
+
+/// `certificateV2.validate` (cert/cert_v2.go), which Nebula v1.12.0 runs
+/// both when signing and on every decode, including the handshake's
+/// `Recombine`. It puts the networks in canonical order; the signature still
+/// covers the details as they were encoded.
+pub(crate) fn validate(d: &mut Details, public_key: &[u8]) -> Result<(), String> {
+    if d.name.is_empty() || d.name.len() > MAX_NAME_LEN {
+        return Err(format!(
+            "name must be 1-{MAX_NAME_LEN} bytes, got {}",
+            d.name.len()
+        ));
+    }
+    if d.groups.iter().any(String::is_empty) {
+        return Err("groups may not be empty".into());
+    }
+    if public_key.is_empty() {
+        return Err("invalid public key".into());
+    }
+    if !d.is_ca && d.networks.is_empty() {
+        return Err("non-CA certificate must contain at least 1 network".into());
+    }
+    for n in &d.networks {
+        if n.prefix_len > family_bits(n) {
+            return Err(format!("invalid network: {}", show(n)));
+        }
+        if n.addr.is_unspecified() {
+            return Err(format!(
+                "non-CA certificates must not use the zero address as a network: {}",
+                show(n)
+            ));
+        }
+        if let IpAddr::V6(a) = n.addr
+            && a.to_ipv4_mapped().is_some()
+        {
+            return Err(format!("4in6 networks are not allowed: {}", show(n)));
+        }
+    }
+    canonicalize(&mut d.networks)?;
+    let has_v4 = d.networks.iter().any(|n| n.addr.is_ipv4());
+    let has_v6 = d.networks.iter().any(|n| n.addr.is_ipv6());
+    for n in &d.unsafe_networks {
+        if n.prefix_len > family_bits(n) {
+            return Err(format!("invalid unsafe network: {}", show(n)));
+        }
+        if d.is_ca {
+            continue;
+        }
+        if n.addr.is_ipv6() && !has_v6 {
+            return Err(format!(
+                "IPv6 unsafe networks require an IPv6 address assignment: {}",
+                show(n)
+            ));
+        }
+        if n.addr.is_ipv4() && !has_v4 {
+            return Err(format!(
+                "IPv4 unsafe networks require an IPv4 address assignment: {}",
+                show(n)
+            ));
+        }
+    }
+    canonicalize(&mut d.unsafe_networks)
+}
+
 pub(crate) fn encode_details(d: &Details) -> Vec<u8> {
     let mut inner = Vec::new();
     write_tlv(&mut inner, TAG_DETAILS_NAME, d.name.as_bytes());
@@ -373,6 +458,8 @@ impl Certificate {
 
         let public_key = r.read_tlv(TAG_CERT_PUBLIC_KEY)?.to_vec();
         let signature = r.read_tlv(TAG_CERT_SIGNATURE)?.to_vec();
+        let mut details = details;
+        validate(&mut details, &public_key).map_err(Error::Der)?;
 
         Ok(Certificate {
             details,
@@ -437,6 +524,8 @@ impl Certificate {
         let raw_details = r.read_tlv_raw(TAG_CERT_DETAILS)?.to_vec();
         let details = decode_details(&raw_details)?;
         let signature = r.read_tlv(TAG_CERT_SIGNATURE)?.to_vec();
+        let mut details = details;
+        validate(&mut details, peer_public_key).map_err(Error::Der)?;
 
         Ok(Certificate {
             details,
@@ -536,6 +625,74 @@ mod tests {
             let der = pem::decode(&fixture(name), pem::CERTIFICATE_V2_BANNER).unwrap();
             let cert = Certificate::decode(&der).unwrap();
             assert_eq!(encode_details(&cert.details), cert.raw_details, "{name}");
+        }
+    }
+
+    /// The fixture host cert with its details changed and re-encoded. The
+    /// signature no longer matches, which decoding does not check.
+    fn reencoded(change: impl FnOnce(&mut Details)) -> Certificate {
+        let der = pem::decode(&fixture("host-a.crt"), pem::CERTIFICATE_V2_BANNER).unwrap();
+        let mut cert = Certificate::decode(&der).unwrap();
+        change(&mut cert.details);
+        cert.raw_details = encode_details(&cert.details);
+        cert
+    }
+
+    fn net(s: &str) -> Network {
+        let (a, l) = s.split_once('/').unwrap();
+        Network {
+            addr: a.parse().unwrap(),
+            prefix_len: l.parse().unwrap(),
+        }
+    }
+
+    /// Nebula v1.12.0 sorts the networks it decodes, so the first network
+    /// is the same on both sides whatever order a signer used.
+    #[test]
+    fn decode_sorts_networks_and_keeps_the_signed_bytes() {
+        let unsorted = reencoded(|d| {
+            d.networks = vec![net("10.100.0.9/16"), net("10.100.0.3/16")];
+        });
+        let cert = Certificate::decode(&unsorted.encode()).unwrap();
+        assert_eq!(
+            cert.details.networks,
+            vec![net("10.100.0.3/16"), net("10.100.0.9/16")]
+        );
+        assert_eq!(cert.raw_details, unsorted.raw_details);
+        let handshake =
+            Certificate::recombine(&cert.encode_for_handshake(), &cert.public_key, cert.curve)
+                .unwrap();
+        assert_eq!(handshake.details.networks, cert.details.networks);
+    }
+
+    /// Details Nebula v1.12.0 refuses to decode.
+    #[test]
+    fn decode_applies_gos_validation() {
+        let changes: [(fn(&mut Details), &str); 6] = [
+            (|d| d.name.clear(), "name"),
+            (|d| d.groups.push(String::new()), "groups may not be empty"),
+            (|d| d.networks.clear(), "at least 1 network"),
+            (|d| d.networks.push(d.networks[0].clone()), "duplicate"),
+            (
+                |d| d.networks = vec![net("10.100.0.5/33")],
+                "invalid network",
+            ),
+            (
+                |d| d.unsafe_networks = vec![net("fd99::/64")],
+                "IPv6 unsafe",
+            ),
+        ];
+        for (change, want) in changes {
+            let cert = reencoded(change);
+            for result in [
+                Certificate::decode(&cert.encode()),
+                Certificate::recombine(&cert.encode_for_handshake(), &cert.public_key, cert.curve),
+            ] {
+                match result {
+                    Err(Error::Der(m)) => assert!(m.contains(want), "{m:?} lacks {want:?}"),
+                    other => panic!("want Der({want:?}), got {other:?}"),
+                }
+            }
         }
     }
 }
