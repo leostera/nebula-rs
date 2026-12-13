@@ -59,11 +59,34 @@ struct Rule {
     ca: usize,
 }
 
+/// Where the peer's unsafe network sits relative to our VPN network.
+#[derive(Clone, Copy, Debug, Arbitrary)]
+enum UnsafeShape {
+    Disjoint,
+    /// Every address in it belongs to our VPN network.
+    Inside,
+    /// It contains our whole VPN network.
+    Covering,
+}
+
 #[derive(Clone, Debug, Arbitrary)]
-struct Case {
+struct Policy {
     ipv6: bool,
-    incoming: bool,
     default_local_any: bool,
+    /// Whether the peer's own address is inside our VPN network.
+    peer_in_vpn: bool,
+    unsafe_shape: UnsafeShape,
+    #[ephyra(gen = gens::vec(any::<Rule>()).len(0..=10))]
+    rules: Vec<Rule>,
+    // Correlate one selector with the first flow in some cases so successful
+    // decisions are common even as the independent policy rules get complex.
+    #[ephyra(gen = gens::int(0..=2))]
+    anchor: usize,
+}
+
+#[derive(Clone, Copy, Debug, Arbitrary)]
+struct Flow {
+    incoming: bool,
     local: Endpoint,
     remote: Endpoint,
     fragment: bool,
@@ -73,12 +96,12 @@ struct Case {
     local_port: usize,
     #[ephyra(gen = gens::int(0..=5))]
     remote_port: usize,
-    #[ephyra(gen = gens::vec(any::<Rule>()).len(0..=10))]
-    rules: Vec<Rule>,
-    // Correlate one selector with the flow in some cases so successful
-    // decisions are common even as the independent policy rules get complex.
-    #[ephyra(gen = gens::int(0..=2))]
-    anchor: usize,
+}
+
+#[derive(Clone, Debug, Arbitrary)]
+struct Case {
+    policy: Policy,
+    flow: Flow,
 }
 
 struct Networks {
@@ -88,49 +111,67 @@ struct Networks {
     peer_unsafe: &'static str,
     local_routed: &'static str,
     remote_routed: &'static str,
+    /// Another node's address in our VPN network.
     unowned: &'static str,
 }
 
 impl Networks {
-    fn new(ipv6: bool) -> Self {
-        if ipv6 {
+    fn new(policy: &Policy) -> Self {
+        use UnsafeShape::*;
+        let (peer_unsafe, remote_routed) = match (policy.ipv6, policy.unsafe_shape) {
+            (false, Disjoint) => ("198.51.100.0/24", "198.51.100.1"),
+            (false, Inside) => ("10.0.0.128/25", "10.0.0.130"),
+            (false, Covering) => ("10.0.0.0/8", "10.200.0.1"),
+            (true, Disjoint) => ("fd20::/64", "fd20::1"),
+            (true, Inside) => ("fd00::100/120", "fd00::101"),
+            (true, Covering) => ("fd00::/16", "fd00:1::1"),
+        };
+        if policy.ipv6 {
             Self {
                 assigned: "fd00::1/64",
-                peer_vpn: "fd00::2/64",
+                peer_vpn: if policy.peer_in_vpn {
+                    "fd00::2/64"
+                } else {
+                    "fd01::2/64"
+                },
                 local_unsafe: "fd10::/64",
-                peer_unsafe: "fd20::/64",
+                peer_unsafe,
                 local_routed: "fd10::1",
-                remote_routed: "fd20::1",
+                remote_routed,
                 unowned: "fd00::9",
             }
         } else {
             Self {
                 assigned: "10.0.0.1/24",
-                peer_vpn: "10.0.0.2/24",
+                peer_vpn: if policy.peer_in_vpn {
+                    "10.0.0.2/24"
+                } else {
+                    "10.1.0.2/24"
+                },
                 local_unsafe: "192.0.2.0/24",
-                peer_unsafe: "198.51.100.0/24",
+                peer_unsafe,
                 local_routed: "192.0.2.1",
-                remote_routed: "198.51.100.1",
+                remote_routed,
                 unowned: "10.0.0.9",
             }
         }
     }
 
-    fn packet(&self, case: &Case) -> Packet {
-        let protocol = [6, 17, if case.ipv6 { 58 } else { 1 }, 47][case.protocol].into();
+    fn packet(&self, ipv6: bool, flow: &Flow) -> Packet {
+        let protocol = [6, 17, if ipv6 { 58 } else { 1 }, 47][flow.protocol].into();
         let ports = [1, 78, 79, 81, 82, 65535];
-        let (local_port, remote_port) = match (case.fragment, protocol) {
+        let (local_port, remote_port) = match (flow.fragment, protocol) {
             (true, _) | (_, Protocol::Other(_)) => (0, 0),
-            (_, Protocol::Icmp | Protocol::IcmpV6) => (0, ports[case.remote_port]),
-            _ => (ports[case.local_port], ports[case.remote_port]),
+            (_, Protocol::Icmp | Protocol::IcmpV6) => (0, ports[flow.remote_port]),
+            _ => (ports[flow.local_port], ports[flow.remote_port]),
         };
         Packet {
-            local_addr: endpoint(case.local, self.assigned, self.local_routed, self.unowned),
-            remote_addr: endpoint(case.remote, self.peer_vpn, self.remote_routed, self.unowned),
+            local_addr: endpoint(flow.local, self.assigned, self.local_routed, self.unowned),
+            remote_addr: endpoint(flow.remote, self.peer_vpn, self.remote_routed, self.unowned),
             local_port,
             remote_port,
             protocol,
-            fragment: case.fragment,
+            fragment: flow.fragment,
         }
     }
 }
@@ -232,106 +273,138 @@ fn protocol_number(protocol: Protocol) -> u8 {
     }
 }
 
+/// Both firewalls for one policy, and the JSON describing it to Go.
+struct Built {
+    network: Networks,
+    firewall: Firewall,
+    peer: PeerIdentity,
+    policy: serde_json::Value,
+}
+
+fn build(policy: &Policy, first: &Flow) -> Built {
+    let network = Networks::new(policy);
+    let mut rules: Vec<_> = policy
+        .rules
+        .iter()
+        .map(|rule| WireRule::from_rule(rule, &network))
+        .collect();
+    let packet = network.packet(policy.ipv6, first);
+    if policy.anchor != 0 {
+        rules.push(WireRule {
+            incoming: first.incoming,
+            protocol: if packet.protocol == Protocol::Other(47) {
+                0
+            } else {
+                protocol_number(packet.protocol)
+            },
+            start: 0,
+            end: 0,
+            groups: &["ops", "prod"],
+            host: "",
+            cidr: "",
+            local_cidr: if policy.anchor == 1 { "any" } else { "" },
+            ca_name: "ca-a",
+            ca_sha: "",
+        });
+    }
+    // Go's config loader rejects rules with no selector at all. Keep the
+    // typed calls on both sides in that same supported domain.
+    rules.retain(|r| {
+        !(r.groups.is_empty()
+            && r.host.is_empty()
+            && r.cidr.is_empty()
+            && r.local_cidr.is_empty()
+            && r.ca_name.is_empty()
+            && r.ca_sha.is_empty())
+    });
+    let assigned = vec![network.assigned.parse().unwrap()];
+    let mut builder = RuleSetBuilder::new(assigned.clone(), true, policy.default_local_any);
+    for rule in &rules {
+        rule.include(&mut builder);
+    }
+    let timeout = Duration::from_secs(60);
+    let firewall = Firewall::new(
+        builder.build(),
+        FirewallOptions {
+            tcp_timeout: timeout,
+            udp_timeout: timeout,
+            default_timeout: timeout,
+            in_send_reject: false,
+            out_send_reject: false,
+            default_local_cidr_any: policy.default_local_any,
+        },
+        assigned,
+        vec![network.local_unsafe.parse().unwrap()],
+    );
+    let peer_vpn = network.peer_vpn.parse::<ipnet::IpNet>().unwrap();
+    let peer = PeerIdentity {
+        name: "peer-a".into(),
+        groups: ["ops".into(), "prod".into()].into(),
+        ca_name: "ca-a".into(),
+        ca_sha: "sha-a".into(),
+        vpn_networks: vec![ipnet::IpNet::from(peer_vpn.addr())],
+        unsafe_networks: vec![network.peer_unsafe.parse().unwrap()],
+    };
+    let policy = json!({
+        "Assigned": network.assigned, "LocalUnsafe": network.local_unsafe,
+        "PeerVPN": network.peer_vpn, "PeerUnsafe": network.peer_unsafe,
+        "DefaultLocalCIDRAny": policy.default_local_any, "Rules": rules,
+    });
+    Built {
+        network,
+        firewall,
+        peer,
+        policy,
+    }
+}
+
+fn decision(result: Result<(), DropReason>) -> &'static str {
+    match result {
+        Ok(()) => "allow",
+        Err(DropReason::InvalidRemoteIp) => "invalid_remote",
+        Err(DropReason::PeerRejected) => "peer_rejected",
+        Err(DropReason::UnsafeVpnOverlap) => "unsafe_overlap",
+        Err(DropReason::InvalidLocalIp) => "invalid_local",
+        Err(DropReason::NoMatchingRule) => "no_rule",
+    }
+}
+
+fn wire_packet(packet: &Packet) -> serde_json::Value {
+    json!({
+        "LocalAddr": packet.local_addr, "RemoteAddr": packet.remote_addr,
+        "LocalPort": packet.local_port, "RemotePort": packet.remote_port,
+        "Protocol": protocol_number(packet.protocol), "Fragment": packet.fragment,
+    })
+}
+
+fn oracle() -> GoOracle {
+    let executable =
+        std::env::var_os("NEBULA_FIREWALL_ORACLE").expect("use tests/interop/release.sh");
+    GoOracle::start(Command::new(executable).arg("-test.run=^TestRustFirewallOracle$"))
+}
+
 #[test]
 #[ignore = "requires the upstream Go oracle built by release.sh"]
 fn go_release_ephyra_matches_generated_firewall_policies() {
-    let executable =
-        std::env::var_os("NEBULA_FIREWALL_ORACLE").expect("use tests/interop/release.sh");
-    let mut oracle =
-        GoOracle::start(Command::new(executable).arg("-test.run=^TestRustFirewallOracle$"));
+    let mut oracle = oracle();
     let config = Config::default()
         .name("go_release_firewall")
         .seed(1120)
-        .tests(1024);
-    check(&config, any::<Case>(), |case| {
-        let network = Networks::new(case.ipv6);
-        let mut rules: Vec<_> = case
-            .rules
-            .iter()
-            .map(|rule| WireRule::from_rule(rule, &network))
-            .collect();
-        let packet = network.packet(&case);
-        if case.anchor != 0 {
-            rules.push(WireRule {
-                incoming: case.incoming,
-                protocol: if packet.protocol == Protocol::Other(47) {
-                    0
-                } else {
-                    protocol_number(packet.protocol)
-                },
-                start: 0,
-                end: 0,
-                groups: &["ops", "prod"],
-                host: "",
-                cidr: "",
-                local_cidr: if case.anchor == 1 { "any" } else { "" },
-                ca_name: "ca-a",
-                ca_sha: "",
-            });
-        }
-        // Go's config loader rejects rules with no selector at all. Keep the
-        // typed calls on both sides in that same supported domain.
-        rules.retain(|r| {
-            !(r.groups.is_empty()
-                && r.host.is_empty()
-                && r.cidr.is_empty()
-                && r.local_cidr.is_empty()
-                && r.ca_name.is_empty()
-                && r.ca_sha.is_empty())
-        });
-        let assigned = vec![network.assigned.parse().unwrap()];
-        let mut builder = RuleSetBuilder::new(assigned.clone(), true, case.default_local_any);
-        for rule in &rules {
-            rule.include(&mut builder);
-        }
-        let timeout = Duration::from_secs(60);
-        let firewall = Firewall::new(
-            builder.build(),
-            FirewallOptions {
-                tcp_timeout: timeout,
-                udp_timeout: timeout,
-                default_timeout: timeout,
-                in_send_reject: false,
-                out_send_reject: false,
-                default_local_cidr_any: case.default_local_any,
-            },
-            assigned,
-            vec![network.local_unsafe.parse().unwrap()],
-        );
-        let peer_vpn = network.peer_vpn.parse::<ipnet::IpNet>().unwrap();
-        let peer = PeerIdentity {
-            name: "peer-a".into(),
-            groups: ["ops".into(), "prod".into()].into(),
-            ca_name: "ca-a".into(),
-            ca_sha: "sha-a".into(),
-            vpn_networks: vec![ipnet::IpNet::from(peer_vpn.addr())],
-            unsafe_networks: vec![network.peer_unsafe.parse().unwrap()],
-        };
-        let rust = match firewall.evaluate(packet, case.incoming, &peer) {
-            Ok(()) => "allow",
-            Err(DropReason::InvalidRemoteIp) => "invalid_remote",
-            Err(DropReason::PeerRejected) => "peer_rejected",
-            Err(DropReason::UnsafeVpnOverlap) => "unsafe_overlap",
-            Err(DropReason::InvalidLocalIp) => "invalid_local",
-            Err(DropReason::NoMatchingRule) => "no_rule",
-        };
-        classify(case.ipv6, "IPv6");
-        classify(case.incoming, "inbound");
+        .tests(2048);
+    let report = check(&config, any::<Case>(), |Case { policy, flow }| {
+        let built = build(&policy, &flow);
+        let packet = built.network.packet(policy.ipv6, &flow);
+        let rust = decision(built.firewall.evaluate(packet, flow.incoming, &built.peer));
+        classify(policy.ipv6, "IPv6");
+        classify(flow.incoming, "inbound");
         classify(packet.fragment, "fragment");
         classify(true, rust);
-        let go = oracle.query(json!({
-            "Assigned": network.assigned, "LocalUnsafe": network.local_unsafe,
-            "PeerVPN": network.peer_vpn, "PeerUnsafe": network.peer_unsafe,
-            "DefaultLocalCIDRAny": case.default_local_any,
-            "Rules": rules, "Incoming": case.incoming,
-            "Packet": {
-                "LocalAddr": packet.local_addr, "RemoteAddr": packet.remote_addr,
-                "LocalPort": packet.local_port, "RemotePort": packet.remote_port,
-                "Protocol": protocol_number(packet.protocol), "Fragment": packet.fragment,
-            },
-        }));
-        assert_eq!(go, rust);
-    })
-    .assert_passed();
+        let mut query = built.policy;
+        query["Incoming"] = json!(flow.incoming);
+        query["Packet"] = wire_packet(&packet);
+        assert_eq!(oracle.query(query), rust);
+    });
     oracle.finish();
+    println!("{report}");
+    report.assert_passed();
 }

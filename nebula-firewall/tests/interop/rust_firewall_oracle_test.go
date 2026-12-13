@@ -29,6 +29,31 @@ type rustOracleCase struct {
 	Rules                                      []rustOracleRule
 	Packet                                     firewall.Packet
 	Incoming                                   bool
+	// Steps, when present, run in order through one Firewall so conntrack
+	// entries from earlier packets apply to later ones.
+	Steps []struct {
+		Packet   firewall.Packet
+		Incoming bool
+	}
+}
+
+func rustOracleDecision(t *testing.T, err error) string {
+	switch err {
+	case nil:
+		return "allow"
+	case ErrInvalidRemoteIP:
+		return "invalid_remote"
+	case ErrPeerRejected:
+		return "peer_rejected"
+	case ErrUnsafeVPNOverlap:
+		return "unsafe_overlap"
+	case ErrInvalidLocalIP:
+		return "invalid_local"
+	case ErrNoMatchingRule:
+		return "no_rule"
+	}
+	t.Fatal(err)
+	return ""
 }
 
 // Run inside the v1.12.0 package to use the same verified identity shape as the
@@ -74,20 +99,17 @@ func TestRustFirewallOracle(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var decision string
-		switch err := fw.Drop(c.Packet, c.Incoming, &host, cas, nil); err {
-		case nil:
-			decision = "allow"
-		case ErrInvalidRemoteIP:
-			decision = "invalid_remote"
-		case ErrInvalidLocalIP:
-			decision = "invalid_local"
-		case ErrNoMatchingRule:
-			decision = "no_rule"
-		default:
-			t.Fatal(err)
+		var result any
+		if c.Steps == nil {
+			result = rustOracleDecision(t, fw.Drop(c.Packet, c.Incoming, &host, cas, nil))
+		} else {
+			decisions := make([]string, len(c.Steps))
+			for i, step := range c.Steps {
+				decisions[i] = rustOracleDecision(t, fw.Drop(step.Packet, step.Incoming, &host, cas, nil))
+			}
+			result = decisions
 		}
-		if err := encoder.Encode(decision); err != nil {
+		if err := encoder.Encode(result); err != nil {
 			t.Fatal(err)
 		}
 	}
