@@ -1,6 +1,6 @@
 //! Parse an IPv4/IPv6 packet's addressing 5-tuple and map it — with
 //! direction-correct local/remote — onto a `nebula_firewall::Packet`,
-//! matching Go nebula's `newFirewallPacket`.
+//! matching Go nebula's `newPacket` (v1.12.0).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -56,67 +56,58 @@ pub fn parse(raw: &[u8], incoming: bool) -> Option<Packet> {
 }
 
 fn read_ports(l4: &[u8]) -> (u16, u16) {
-    if l4.len() < 4 {
-        return (0, 0);
-    }
-    let src = u16::from_be_bytes([l4[0], l4[1]]);
-    let dst = u16::from_be_bytes([l4[2], l4[3]]);
-    (src, dst)
+    (
+        u16::from_be_bytes([l4[0], l4[1]]),
+        u16::from_be_bytes([l4[2], l4[3]]),
+    )
 }
 
+/// Mirrors Go's `parseV4` (v1.12.0 outside.go).
 fn parse_ipv4(raw: &[u8]) -> Option<FiveTuple> {
     if raw.len() < 20 {
         return None;
     }
     let ihl = ((raw[0] & 0x0f) as usize) * 4;
-    if ihl < 20 || raw.len() < ihl {
+    if ihl < 20 {
         return None;
     }
-    let proto_num = raw[9];
-    let frag_word = u16::from_be_bytes([raw[6], raw[7]]);
+    let protocol = Protocol::from(raw[9]);
     // Keyed off the fragment offset alone, deliberately ignoring the MF bit:
     // a first fragment (MF set, offset 0) still carries the transport header,
     // so it is matched on its real ports rather than against the
-    // PORT_FRAGMENT table. Matches Go's parseV4 and parse_ipv6 below.
-    let frag_offset = frag_word & 0x1fff;
-    let fragment = frag_offset != 0;
-
-    let src = IpAddr::V4(Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]));
-    let dst = IpAddr::V4(Ipv4Addr::new(raw[16], raw[17], raw[18], raw[19]));
-
-    let protocol = Protocol::from(proto_num);
+    // PORT_FRAGMENT table.
+    let fragment = u16::from_be_bytes([raw[6], raw[7]]) & 0x1fff != 0;
 
     // Anything but a later fragment must carry a complete L4 header for us
     // to key on: 4 bytes for a port pair, 6 for ICMP so the identifier is
     // covered too. Go drops packets shorter than this rather than parsing
     // them with zeroed ports, so the firewall never evaluates a truncated
-    // packet as if it were a well-formed one.
-    //
-    // Gated on `frag_offset` alone, not `fragment`: the first fragment of a
-    // fragmented packet (MF set, offset 0) does carry a full L4 header. Note
-    // that our `fragment` flag additionally folds in the MF bit, where Go
-    // keys it off the offset alone — a pre-existing divergence that only
-    // affects which rule table a first fragment is matched against.
-    if frag_offset == 0 {
-        let need = ihl + if protocol == Protocol::Icmp { 6 } else { 4 };
-        if raw.len() < need {
-            return None;
-        }
+    // packet as if it were a well-formed one. The same bound rejects an IHL
+    // that runs past the buffer.
+    let need = ihl
+        + match (fragment, protocol) {
+            (true, _) => 0,
+            (false, Protocol::Icmp) => 6,
+            (false, _) => 4,
+        };
+    if raw.len() < need {
+        return None;
     }
 
-    // Ports live in the L4 header, present only on the first fragment
-    // (offset 0) of a TCP/UDP packet.
-    let (src_port, dst_port) =
-        if frag_offset == 0 && matches!(protocol, Protocol::Tcp | Protocol::Udp) {
-            read_ports(&raw[ihl..])
-        } else {
-            (0, 0)
-        };
-
+    let src = IpAddr::V4(Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]));
+    let dst = IpAddr::V4(Ipv4Addr::new(raw[16], raw[17], raw[18], raw[19]));
     // Unlike ICMPv6, every ICMPv4 type has the identifier field at the same
-    // offset, so Go reads it unconditionally here.
-    let icmp_identifier = (frag_offset == 0 && protocol == Protocol::Icmp)
-        .then(|| u16::from_be_bytes([raw[ihl + 4], raw[ihl + 5]]));
+    // offset, so Go reads it unconditionally. Every other protocol has its
+    // first four bytes read as a port pair, as Go does: an any-protocol rule
+    // with a port then filters GRE or SCTP exactly as upstream would.
+    let (src_port, dst_port, icmp_identifier) = match (fragment, protocol) {
+        (true, _) => (0, 0, None),
+        (false, Protocol::Icmp) => (0, 0, Some(u16::from_be_bytes([raw[ihl + 4], raw[ihl + 5]]))),
+        (false, _) => {
+            let (src_port, dst_port) = read_ports(&raw[ihl..]);
+            (src_port, dst_port, None)
+        }
+    };
 
     Some(FiveTuple {
         src,
@@ -132,125 +123,146 @@ fn parse_ipv4(raw: &[u8]) -> Option<FiveTuple> {
 // IPv6 next-header numbers the chain walk treats specially. These are raw
 // wire numbers rather than `Protocol` values on purpose: `Protocol::from(0)`
 // is `Protocol::Any`, which would make the Hop-by-Hop arm read as a match on
-// "any protocol". Hop-by-Hop (0), Routing (43) and Destination-Options (60)
-// need no constants — they use the standard length encoding and so fall
-// through to the default arm.
+// "any protocol".
+const NH_HOP_BY_HOP: u8 = 0;
 const NH_TCP: u8 = 6;
 const NH_UDP: u8 = 17;
+const NH_ROUTING: u8 = 43;
 const NH_FRAGMENT: u8 = 44;
-const NH_ESP: u8 = 50;
 const NH_AH: u8 = 51;
 const NH_ICMPV6: u8 = 58;
-const NH_NO_NEXT: u8 = 59;
+const NH_DESTINATION: u8 = 60;
+
+/// Go walks at most this many extension headers, then fails closed.
+const MAX_IPV6_EXTENSION_HEADERS: usize = 8;
+
+/// The upper-layer header an IPv6 extension-header chain leads to.
+struct UpperLayer {
+    next_header: u8,
+    offset: usize,
+    /// A non-first fragment: what follows is payload, not a transport header.
+    later_fragment: bool,
+}
 
 /// Walks the IPv6 extension-header chain to the upper-layer header, mirroring
-/// Go nebula's `parseV6` (v1.11.0). The firewall has to land on exactly the
-/// offset the host's own stack will: if it stops short, it reads
+/// Go's `iputil.IPv6FindUpperProtocol` (v1.12.0). The firewall has to land on
+/// exactly the offset the host's own stack will: if it stops short, it reads
 /// attacker-controlled option bytes as the transport header and filters on
 /// the wrong protocol and ports.
+///
+/// Only Hop-by-Hop, Routing, Destination Options, Fragment and AH are
+/// extension headers. Anything else, including ESP, No Next Header and
+/// protocols Nebula does not inspect such as GRE or SCTP, is the upper layer.
+/// Walking an unknown protocol as if it were an extension header would let
+/// its payload pose as a forged transport header.
 ///
 /// Every length computation here is done in `usize`. Doing it in `u8` — as
 /// nebula did before #1789 — lets a header with a length field of 255 wrap
 /// to 0, which then clamps to the 8-byte minimum and lands the walk ~2KB
 /// early. That was a firewall port/proto bypass upstream; see
 /// `ipv6_max_length_extension_header_does_not_overflow`.
-fn parse_ipv6(raw: &[u8]) -> Option<FiveTuple> {
-    if raw.len() < 40 {
-        return None;
-    }
-    let mut src_octets = [0u8; 16];
-    src_octets.copy_from_slice(&raw[8..24]);
-    let mut dst_octets = [0u8; 16];
-    dst_octets.copy_from_slice(&raw[24..40]);
-    let src = IpAddr::V6(Ipv6Addr::from(src_octets));
-    let dst = IpAddr::V6(Ipv6Addr::from(dst_octets));
-
-    let terminal = |protocol, src_port, dst_port, icmp_identifier, fragment| {
-        Some(FiveTuple {
-            src,
-            dst,
-            protocol,
-            src_port,
-            dst_port,
-            icmp_identifier,
-            fragment,
-        })
-    };
-
-    // `proto_at` indexes the byte naming the *next* header — initially the
-    // fixed header's Next Header field, thereafter the first byte of each
-    // extension header. `offset` is where that named header starts.
-    let mut proto_at = 6usize;
+fn find_upper_layer(raw: &[u8]) -> Option<UpperLayer> {
+    let mut next_header = raw[6];
     let mut offset = 40usize;
-
-    loop {
-        let next_header = *raw.get(proto_at)?;
-        let protocol = Protocol::from(next_header);
-
-        // How far past `offset` the following header starts. The terminal
-        // cases return instead of setting this.
-        let advance = match next_header {
-            // Encrypted from here on, or explicitly nothing follows: there is
-            // no transport header to find.
-            NH_ESP | NH_NO_NEXT => return terminal(protocol, 0, 0, None, false),
-
-            NH_ICMPV6 => {
-                if raw.len() < offset + 6 {
-                    return None;
-                }
-                // Unlike ICMPv4, only echo request (128) and echo reply (129)
-                // carry an identifier; other types have something else in
-                // those bytes, so reading it would key conntrack on garbage.
-                //
-                // Note: Go reads the *code* byte (`data[offset+1]`) rather
-                // than the type at `data[offset]`, so upstream never actually
-                // extracts the identifier for real echo traffic — its test
-                // masks this by building packets with 128 in the code byte.
-                // We read the type.
-                let id = matches!(raw[offset], 128 | 129)
-                    .then(|| u16::from_be_bytes([raw[offset + 4], raw[offset + 5]]));
-                return terminal(protocol, 0, 0, id, false);
+    for _ in 0..MAX_IPV6_EXTENSION_HEADERS {
+        match next_header {
+            NH_HOP_BY_HOP | NH_ROUTING | NH_DESTINATION => {
+                let length = *raw.get(offset + 1)? as usize;
+                next_header = raw[offset];
+                offset += (length + 1) << 3;
             }
-
-            NH_TCP | NH_UDP => {
-                if raw.len() < offset + 4 {
-                    return None;
-                }
-                let (src_port, dst_port) = read_ports(&raw[offset..]);
-                return terminal(protocol, src_port, dst_port, None, false);
-            }
-
             NH_FRAGMENT => {
                 if raw.len() < offset + 8 {
                     return None;
                 }
-                // Only the first fragment carries the transport header. Past
-                // that, the following bytes are payload continuation, so
-                // reading them as ports would give every fragment its own
-                // conntrack key. Like parseV4, `fragment` keys off the offset
-                // alone, so a first fragment is not flagged as one.
-                let frag_offset = u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]) & !0x7;
-                if frag_offset != 0 {
-                    return terminal(Protocol::from(raw[offset]), 0, 0, None, true);
+                // Only the first fragment carries the transport header; a
+                // later one reports the fragmented protocol and stops.
+                let fragment_offset = u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]) >> 3;
+                if fragment_offset != 0 {
+                    return Some(UpperLayer {
+                        next_header: raw[offset],
+                        offset,
+                        later_fragment: true,
+                    });
                 }
-                8 // fragment headers are always 8 bytes
+                next_header = raw[offset];
+                offset += 8;
             }
-
             // Authentication headers count in 4-byte units and exclude the
             // first 8 bytes, unlike every other extension header.
-            NH_AH => (*raw.get(offset + 1)? as usize + 2) << 2,
-
-            // Hop-by-Hop, Routing, Destination-Options and anything else
-            // using the standard "length in 8-byte units, excluding the first
-            // 8" encoding.
-            _ => (*raw.get(offset + 1)? as usize + 1) << 3,
-        };
-
-        // Each extension header is at least 8 bytes, so `offset` strictly
-        // increases and the walk terminates once it runs past the buffer.
-        proto_at = offset;
-        offset += advance;
+            NH_AH => {
+                let length = *raw.get(offset + 1)? as usize;
+                next_header = raw[offset];
+                offset += (length + 2) << 2;
+            }
+            // A previous header may have declared a length past the packet.
+            _ if offset > raw.len() => return None,
+            _ => {
+                return Some(UpperLayer {
+                    next_header,
+                    offset,
+                    later_fragment: false,
+                });
+            }
+        }
     }
+    None
+}
+
+/// Mirrors Go's `parseV6` (v1.12.0 outside.go).
+fn parse_ipv6(raw: &[u8]) -> Option<FiveTuple> {
+    if raw.len() < 40 {
+        return None;
+    }
+    let src = IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&raw[8..24]).unwrap()));
+    let dst = IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&raw[24..40]).unwrap()));
+    let UpperLayer {
+        next_header,
+        offset,
+        later_fragment,
+    } = find_upper_layer(raw)?;
+
+    // Non-first fragments carry no transport header, so there are no ports.
+    let (src_port, dst_port, icmp_identifier) = match next_header {
+        _ if later_fragment => (0, 0, None),
+        NH_ICMPV6 => {
+            // An ICMPv6 message is at least type, code and checksum. Only
+            // echo request (128) and echo reply (129) carry an identifier;
+            // other types have something else in those bytes, so reading it
+            // would key conntrack on garbage.
+            if raw.len() < offset + 4 {
+                return None;
+            }
+            let id = if matches!(raw[offset], 128 | 129) {
+                if raw.len() < offset + 6 {
+                    return None;
+                }
+                u16::from_be_bytes([raw[offset + 4], raw[offset + 5]])
+            } else {
+                0
+            };
+            (0, 0, Some(id))
+        }
+        NH_TCP | NH_UDP => {
+            if raw.len() < offset + 4 {
+                return None;
+            }
+            let (src_port, dst_port) = read_ports(&raw[offset..]);
+            (src_port, dst_port, None)
+        }
+        // Ports are not set for protocols Nebula doesn't inspect.
+        _ => (0, 0, None),
+    };
+
+    Some(FiveTuple {
+        src,
+        dst,
+        protocol: Protocol::from(next_header),
+        src_port,
+        dst_port,
+        icmp_identifier,
+        fragment: later_fragment,
+    })
 }
 
 #[cfg(test)]
@@ -639,5 +651,63 @@ mod tests {
     #[test]
     fn unknown_ip_version_is_rejected() {
         assert!(parse(&[0x35, 0, 0, 0], false).is_none());
+    }
+
+    // The cases below are divergences from Go v1.12.0 found by the
+    // differential test in tests/interop_packet.rs.
+
+    #[test]
+    fn ipv6_unknown_next_header_is_the_upper_layer() {
+        // GRE is not an extension header. Walking it as one would read its
+        // payload as a transport header two layers further on.
+        let raw = ipv6(
+            47,
+            [0xfd; 16],
+            [0xfe; 16],
+            &[6, 0, 0, 0, 0, 0, 0, 0, 0x04, 0xd2, 0, 80],
+        );
+        let pkt = parse(&raw, false).unwrap();
+        assert_eq!(pkt.protocol, Protocol::Other(47));
+        assert_eq!((pkt.local_port, pkt.remote_port), (0, 0));
+    }
+
+    #[test]
+    fn ipv6_more_than_eight_extension_headers_fail_closed() {
+        let chain = |count| {
+            let mut payload = Vec::new();
+            for i in 1..count {
+                payload.extend(ext_header(if i + 1 == count { 6 } else { 60 }, 0, 8));
+            }
+            payload.extend_from_slice(&ports(1234, 80));
+            ipv6(60, [0xfd; 16], [0xfe; 16], &payload)
+        };
+        assert_eq!(parse(&chain(8), false).unwrap().remote_port, 80);
+        assert!(parse(&chain(9), false).is_none());
+    }
+
+    #[test]
+    fn ipv6_extension_header_running_past_the_buffer_before_esp_is_rejected() {
+        let mut raw = ipv6(43, [0xfd; 16], [0xfe; 16], &ext_header(50, 0, 8));
+        raw.truncate(raw.len() - 2);
+        assert!(parse(&raw, false).is_none());
+    }
+
+    #[test]
+    fn ipv6_non_echo_icmpv6_needs_only_type_code_and_checksum() {
+        let raw = ipv6(58, [0xfd; 16], [0xfe; 16], &[135, 0, 0, 0]);
+        let pkt = parse(&raw, false).unwrap();
+        assert_eq!(pkt.protocol, Protocol::IcmpV6);
+        assert_eq!((pkt.local_port, pkt.remote_port), (0, 0));
+    }
+
+    #[test]
+    fn ipv4_uninspected_protocols_carry_ports_like_go() {
+        // Go reads the first four transport bytes of every non-ICMP IPv4
+        // packet as ports, so an any-protocol rule with a port filters them.
+        let raw = ipv4(132, [10, 0, 0, 1], [10, 0, 0, 2], 0, &ports(1111, 443));
+        let pkt = parse(&raw, true).unwrap();
+        assert_eq!(pkt.protocol, Protocol::Other(132));
+        assert_eq!((pkt.local_port, pkt.remote_port), (443, 1111));
+        assert!(parse(&raw[..22], true).is_none());
     }
 }
