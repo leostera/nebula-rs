@@ -27,24 +27,39 @@ use chacha20poly1305::ChaCha20Poly1305;
 use crate::error::Error;
 use crate::handshake::Cipher;
 
-const WINDOW_SIZE: u64 = 1024;
+const WINDOW_SIZE: u64 = 8192;
+const WORDS: usize = WINDOW_SIZE as usize / 64;
+/// IX exchanges two messages, which use message counters 1 and 2.
+const HANDSHAKE_MESSAGES: u64 = 2;
 
-/// A 1024-entry sliding replay window, matching nebula's `ReplayWindow`
+/// An 8192-entry sliding replay window, matching nebula's `ReplayWindow`
 /// constant (connection_state.go) and `Bits` implementation (bits.go):
-/// tracks which of the last 1024 message counters have already been seen,
+/// (v1.12.0) tracks which of the last 8192 message counters have been seen,
 /// rejecting duplicates and counters too far behind the current
 /// high-water mark.
 pub struct ReplayWindow {
     current: u64,
-    seen: [u64; 16], // 1024 bits = 16 u64 words
+    /// Bit `n` records counter `current - n`.
+    seen: [u64; WORDS],
 }
 
 impl ReplayWindow {
+    /// Counter 0 starts out seen, as in Go's `NewBits`: no sender ever
+    /// uses it, so a packet that claims it is a replay or a forgery.
     pub fn new() -> Self {
-        Self {
-            current: 0,
-            seen: [0; 16],
+        let mut seen = [0; WORDS];
+        seen[0] = 1;
+        Self { current: 0, seen }
+    }
+
+    /// A window with the handshake's message counters already seen, as
+    /// `newConnectionStateFromResult` (connection_state.go) seeds it.
+    pub fn after_handshake() -> Self {
+        let mut window = Self::new();
+        for counter in 1..=HANDSHAKE_MESSAGES {
+            window.check_and_update(counter);
         }
+        window
     }
 
     /// Returns `true` if `counter` would be accepted, without marking it
@@ -65,7 +80,7 @@ impl ReplayWindow {
         if counter > self.current {
             let shift = counter - self.current;
             if shift >= WINDOW_SIZE {
-                self.seen = [0; 16];
+                self.seen = [0; WORDS];
             } else {
                 self.shift_left(shift);
             }
@@ -96,14 +111,17 @@ impl ReplayWindow {
         self.seen[word] & (1 << bit) != 0
     }
 
+    /// Ages every recorded counter by `n < WINDOW_SIZE` positions.
     fn shift_left(&mut self, n: u64) {
-        for _ in 0..n {
-            let mut carry = 0u64;
-            for word in self.seen.iter_mut() {
-                let new_carry = *word >> 63;
-                *word = (*word << 1) | carry;
-                carry = new_carry;
-            }
+        let words = (n / 64) as usize;
+        let bits = (n % 64) as u32;
+        for i in (0..WORDS).rev() {
+            let whole = i.checked_sub(words).map_or(0, |j| self.seen[j]);
+            let carried = match i.checked_sub(words + 1) {
+                Some(j) if bits != 0 => self.seen[j] >> (64 - bits),
+                _ => 0,
+            };
+            self.seen[i] = (whole << bits) | carried;
         }
     }
 }
@@ -193,8 +211,8 @@ impl Transport {
             // the AEAD nonce, echoed verbatim in the packet header, so the receiver
             // decrypts with whatever value it's handed — but matching nebula's
             // sequence exactly removes any ambiguity.
-            send_counter: 2,
-            replay: ReplayWindow::new(),
+            send_counter: HANDSHAKE_MESSAGES,
+            replay: ReplayWindow::after_handshake(),
         }
     }
 
@@ -273,15 +291,16 @@ mod tests {
     fn accepts_reordered_packet_within_window() {
         let mut w = ReplayWindow::new();
         assert!(w.check_and_update(10));
-        assert!(w.check_and_update(8)); // arrived late, but within the last 1024
+        assert!(w.check_and_update(8)); // arrived late, but within the window
         assert!(!w.check_and_update(8)); // now a duplicate
     }
 
     #[test]
     fn rejects_packet_older_than_the_window() {
         let mut w = ReplayWindow::new();
-        assert!(w.check_and_update(2000));
-        assert!(!w.check_and_update(1)); // 1999 behind the high-water mark, window is 1024
+        assert!(w.check_and_update(9000));
+        assert!(w.check_and_update(809)); // 8191 behind: the oldest tracked counter
+        assert!(!w.check_and_update(808)); // 8192 behind the high-water mark
     }
 
     #[test]
@@ -364,5 +383,15 @@ mod tests {
                 .decrypt(3, b"wrong-header-byte", &ciphertext[..len], &mut plaintext)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn counter_zero_and_handshake_counters_are_already_seen() {
+        // Go's NewBits marks counter 0 and newConnectionStateFromResult
+        // marks each handshake message's counter.
+        assert!(!ReplayWindow::new().check(0));
+        let window = ReplayWindow::after_handshake();
+        assert!(!window.check(0) && !window.check(1) && !window.check(2));
+        assert!(window.check(3));
     }
 }
