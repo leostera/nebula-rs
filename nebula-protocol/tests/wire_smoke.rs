@@ -218,7 +218,10 @@ fn go_release_ephyra_lighthouse_messages() {
             .collect()
     };
     let report = check(
-        &Config::default().tests(1024),
+        &Config::default()
+            .name("go_release_lighthouse_messages")
+            .seed(1120)
+            .tests(1024),
         cases,
         |(query, vpn, addrs)| {
             let candidates: Vec<_> = addrs
