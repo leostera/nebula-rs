@@ -3,3 +3,6 @@
 
 # Local Superpowers planning docs (specs/plans) — not tracked
 **/docs/superpowers/
+
+# Local compatibility tracking notes — not tracked
+docs/compatibility-review.md
