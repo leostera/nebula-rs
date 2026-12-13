@@ -267,3 +267,108 @@ fn ephyra_generated_session_loss_cancellation_and_restart() {
     })
     .assert_passed();
 }
+
+#[derive(Clone, Debug, Arbitrary)]
+struct Delivery {
+    chacha: bool,
+    #[ephyra(gen = gens::int(1..=24))]
+    packets: usize,
+    /// Positions among the sent packets, in delivery order and wrapped at
+    /// `packets`. Missing positions are lost and repeats are duplicates.
+    #[ephyra(gen = gens::vec(gens::int(0..=23usize)).len(0..=48))]
+    order: Vec<usize>,
+}
+
+async fn deliver(delivery: Delivery) {
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+    let cipher = if delivery.chacha {
+        Cipher::ChaChaPoly
+    } else {
+        Cipher::AesGcm
+    };
+    let a = Session::new(config(true, cipher, relay_addr))
+        .await
+        .unwrap();
+    let b = Session::new(config(false, cipher, relay_addr))
+        .await
+        .unwrap();
+    let link = Link {
+        relay,
+        initiator: a.local_addr().unwrap(),
+        responder: b.local_addr().unwrap(),
+    };
+    let mut connect = Box::pin(a.connect(B_VPN));
+    start_attempt(connect.as_mut()).await;
+    let request = link.request().await;
+    link.complete_handshake(
+        &request,
+        Loss {
+            requests: 0,
+            replies: 0,
+        },
+    )
+    .await;
+    timeout(DELIVERY_TIMEOUT, connect).await.unwrap().unwrap();
+
+    let mut sent = Vec::new();
+    for index in 0..delivery.packets {
+        a.send(B_VPN, &[index as u8]).await.unwrap();
+        sent.push(
+            link.read_packet(link.initiator, message_type::MESSAGE, false)
+                .await,
+        );
+    }
+    let mut expected = Vec::new();
+    for position in &delivery.order {
+        let index = position % delivery.packets;
+        link.relay
+            .send_to(&sent[index], link.responder)
+            .await
+            .unwrap();
+        if !expected.contains(&index) {
+            expected.push(index);
+        }
+    }
+    // A final packet marks the end; everything before it has been handled.
+    a.send(B_VPN, b"end").await.unwrap();
+    let end = link
+        .read_packet(link.initiator, message_type::MESSAGE, false)
+        .await;
+    link.relay.send_to(&end, link.responder).await.unwrap();
+
+    let mut received = Vec::new();
+    loop {
+        let (from, payload) = timeout(DELIVERY_TIMEOUT, b.recv()).await.unwrap().unwrap();
+        assert_eq!(from, A_VPN);
+        if payload == b"end" {
+            break;
+        }
+        received.push(usize::from(payload[0]));
+    }
+    assert_eq!(received, expected, "each surviving packet exactly once");
+}
+
+#[test]
+fn ephyra_lost_duplicated_and_reordered_data_is_delivered_once() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let config = Config::default()
+        .name("session_delivery")
+        .seed(1120)
+        .tests(64);
+    check(&config, any::<Delivery>(), |delivery| {
+        let wrapped = delivery.order.iter().map(|p| p % delivery.packets);
+        let distinct: std::collections::HashSet<_> = wrapped.clone().collect();
+        classify(distinct.len() < delivery.packets, "loss");
+        classify(distinct.len() < delivery.order.len(), "duplicates");
+        classify(
+            wrapped.clone().zip(wrapped.skip(1)).any(|(x, y)| y < x),
+            "reordered",
+        );
+        runtime.block_on(deliver(delivery));
+    })
+    .assert_passed();
+}
