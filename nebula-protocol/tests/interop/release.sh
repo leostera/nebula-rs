@@ -8,6 +8,7 @@ version=1.12.0
 repo=https://github.com/slackhq/nebula
 export NEBULA_BIN="$work/nebula" NEBULA_FIXTURES="$work" NEBULA_VECTORS="$work/vectors"
 export NEBULA_WIRE="$work/wire-check"
+export NEBULA_FIREWALL_ORACLE="$work/firewall-oracle"
 root=$PWD
 filter=go_release
 case "${1:-}" in
@@ -37,6 +38,8 @@ esac
   if [[ $filter == go_release ]]; then
     "$NEBULA_WIRE" -vectors > "$NEBULA_VECTORS"
   fi
+  cp "$root/nebula-firewall/tests/interop/rust_firewall_oracle_test.go" .
+  go test -mod=readonly -c -o "$NEBULA_FIREWALL_ORACLE" .
 )
-cargo test --locked -p nebula-protocol \
-  --test interop_aes --test wire_smoke "$filter" -- --ignored --nocapture
+cargo test --locked -p nebula-protocol -p nebula-firewall \
+  --test interop_aes --test wire_smoke --test interop_firewall "$filter" -- --ignored --nocapture
