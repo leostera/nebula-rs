@@ -1,6 +1,5 @@
-//! AES-256-GCM interoperability with Go Nebula. The Docker harness
-//! exercises v1.11.0. The restart test uses a local binary (tested with
-//! v1.12.0) and needs no Docker or TUN privileges.
+//! Docker AES interoperability and local Go release checks for both ciphers.
+//! Run tests/interop/release.sh for the pinned suite with fresh certificates.
 //!
 //! cargo test --test interop_aes handshake_and_icmp -- --ignored
 //! NEBULA_BIN=/path/to/nebula cargo test --test interop_aes restart -- --ignored
@@ -11,48 +10,9 @@ use std::time::Duration;
 use nebula_protocol::handshake::Cipher;
 use nebula_protocol::session::{Session, SessionConfig};
 
-fn checksum(data: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-    }
-    if let [last] = chunks.remainder() {
-        sum += (*last as u32) << 8;
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-/// Builds a minimal, valid IPv4 + ICMP echo-request packet — real
-/// nebula's tun device only forwards valid IP packets, so a raw payload
-/// wouldn't prove anything about the tunnel actually working end to end.
-fn build_icmp_echo_request(src: Ipv4Addr, dst: Ipv4Addr, id: u16, seq: u16) -> Vec<u8> {
-    let mut icmp = vec![8u8, 0, 0, 0]; // type=8 (echo request), code=0, checksum placeholder
-    icmp.extend_from_slice(&id.to_be_bytes());
-    icmp.extend_from_slice(&seq.to_be_bytes());
-    icmp.extend_from_slice(b"nebula-protocol-interop");
-    let cksum = checksum(&icmp);
-    icmp[2..4].copy_from_slice(&cksum.to_be_bytes());
-
-    let total_len = 20 + icmp.len();
-    let mut ip = vec![0x45, 0x00];
-    ip.extend_from_slice(&(total_len as u16).to_be_bytes());
-    ip.extend_from_slice(&[0x00, 0x00]); // identification
-    ip.extend_from_slice(&[0x40, 0x00]); // flags/fragment offset: don't fragment
-    ip.push(64); // TTL
-    ip.push(1); // protocol = ICMP
-    ip.extend_from_slice(&[0x00, 0x00]); // header checksum placeholder
-    ip.extend_from_slice(&src.octets());
-    ip.extend_from_slice(&dst.octets());
-    let ip_cksum = checksum(&ip);
-    ip[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
-
-    ip.extend_from_slice(&icmp);
-    ip
-}
+#[path = "interop/icmp.rs"]
+pub mod icmp;
+use icmp::build_icmp_echo_request;
 
 #[tokio::test]
 #[ignore]
@@ -147,14 +107,38 @@ impl Drop for GoPeer {
     }
 }
 
+fn fixture_dir() -> std::path::PathBuf {
+    std::env::var_os("NEBULA_FIXTURES")
+        .map(Into::into)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
+}
+
+fn session_config(host: &str, cipher: Cipher, addr: SocketAddr) -> SessionConfig {
+    let dir = fixture_dir();
+    SessionConfig {
+        ca_cert_pem: std::fs::read(dir.join("ca.crt")).unwrap(),
+        host_cert_pem: std::fs::read(dir.join(format!("{host}.crt"))).unwrap(),
+        host_key_pem: std::fs::read(dir.join(format!("{host}.key"))).unwrap(),
+        cipher,
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        lighthouses: vec![],
+        static_hosts: vec![(IpAddr::from([10, 100, 0, 2]), addr)],
+    }
+}
+
 impl GoPeer {
-    async fn start(addr: SocketAddr) -> Self {
+    async fn start(addr: SocketAddr, cipher: Cipher, lighthouse: bool) -> Self {
+        let cipher = match cipher {
+            Cipher::AesGcm => "aes",
+            Cipher::ChaChaPoly => "chachapoly",
+        };
         let config = std::env::temp_dir().join(format!(
             "nebula-restart-{}-{}.yml",
             std::process::id(),
             addr.port()
         ));
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let dir = fixture_dir();
+        let fixtures = dir.display();
         use std::io::Write;
         writeln!(
             std::fs::File::create_new(&config).unwrap(),
@@ -168,7 +152,9 @@ listen:
   port: {}
 tun:
   disabled: true
-cipher: aes
+cipher: {cipher}
+lighthouse:
+  am_lighthouse: {lighthouse}
 logging:
   level: error
 firewall:
@@ -205,33 +191,27 @@ firewall:
 
 #[tokio::test]
 #[ignore = "requires Go Nebula binary"]
-async fn recover_after_go_peer_restart() {
+async fn go_release_aes_restart() {
+    recover_after_go_peer_restart(Cipher::AesGcm).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Go Nebula binary"]
+async fn go_release_chachapoly_restart() {
+    recover_after_go_peer_restart(Cipher::ChaChaPoly).await;
+}
+
+async fn recover_after_go_peer_restart(cipher: Cipher) {
     let addr = std::net::UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
-    let peer = GoPeer::start(addr).await;
-    let fixture = |name: &str| {
-        std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures")
-                .join(name),
-        )
-        .unwrap()
-    };
+    let peer = GoPeer::start(addr, cipher, false).await;
     let a = Ipv4Addr::new(10, 100, 0, 1);
     let b = Ipv4Addr::new(10, 100, 0, 2);
-    let session = Session::new(SessionConfig {
-        ca_cert_pem: fixture("ca.crt"),
-        host_cert_pem: fixture("host-a.crt"),
-        host_key_pem: fixture("host-a.key"),
-        cipher: Cipher::AesGcm,
-        bind_addr: "127.0.0.1:0".parse().unwrap(),
-        lighthouses: vec![],
-        static_hosts: vec![(b.into(), addr)],
-    })
-    .await
-    .unwrap();
+    let session = Session::new(session_config("host-a", cipher, addr))
+        .await
+        .unwrap();
     session.connect(b.into()).await.unwrap();
     let echo = async |seq| {
         let packet = build_icmp_echo_request(a, b, 42, seq);
@@ -251,8 +231,65 @@ async fn recover_after_go_peer_restart() {
         .await
         .expect("before restart");
     drop(peer);
-    let _replacement = GoPeer::start(addr).await;
+    let _replacement = GoPeer::start(addr, cipher, false).await;
     tokio::time::timeout(Duration::from_secs(20), echo(2))
         .await
         .expect("after restart");
+}
+
+#[tokio::test]
+#[ignore = "run tests/interop/release.sh for three fresh Go certificates"]
+async fn go_release_lighthouse_discovery() {
+    discover_through_go_lighthouse(false).await;
+}
+
+#[tokio::test]
+#[ignore = "run tests/interop/release.sh for three fresh Go certificates"]
+async fn go_release_lighthouse_reregistration() {
+    discover_through_go_lighthouse(true).await;
+}
+
+async fn discover_through_go_lighthouse(restart: bool) {
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut peer = GoPeer::start(addr, Cipher::AesGcm, true).await;
+    let client = |host| {
+        let mut cfg = session_config(host, Cipher::AesGcm, addr);
+        cfg.lighthouses.push(IpAddr::from([10, 100, 0, 2]));
+        Session::new(cfg)
+    };
+    let c = client("host-c").await.unwrap();
+    // A fresh client has no cached route. The replacement lighthouse can
+    // learn host-c only if the existing client sends another registration.
+    if restart {
+        drop(peer);
+        peer = GoPeer::start(addr, Cipher::AesGcm, true).await;
+    }
+    let a = client("host-a").await.unwrap();
+    let dst = IpAddr::from([10, 100, 0, 3]);
+    tokio::time::timeout(Duration::from_secs(if restart { 40 } else { 8 }), async {
+        loop {
+            match a.connect(dst).await {
+                Ok(()) => break,
+                Err(nebula_protocol::Error::PeerUnreachable(_)) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("discovery handshake failed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("lighthouse should learn the registered client");
+    drop(peer);
+    a.send(dst, b"through discovery").await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), c.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        received,
+        (IpAddr::from([10, 100, 0, 1]), b"through discovery".to_vec())
+    );
 }
