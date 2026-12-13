@@ -239,3 +239,6 @@ mod tests {
         assert_eq!(ct.get(&p, t0 + Duration::from_secs(5)), Some((true, 7)));
     }
 }
+
+#[cfg(test)]
+mod model_tests;
