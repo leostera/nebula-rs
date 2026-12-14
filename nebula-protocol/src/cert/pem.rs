@@ -4,6 +4,8 @@
 
 use crate::error::Error;
 
+/// Nebula's v1 (protobuf) certificate, which this crate does not decode.
+pub const CERTIFICATE_V1_BANNER: &str = "NEBULA CERTIFICATE";
 pub const CERTIFICATE_V2_BANNER: &str = "NEBULA CERTIFICATE V2";
 pub const X25519_PRIVATE_KEY_BANNER: &str = "NEBULA X25519 PRIVATE KEY";
 pub const X25519_PUBLIC_KEY_BANNER: &str = "NEBULA X25519 PUBLIC KEY";
@@ -20,6 +22,16 @@ pub fn decode(input: &[u8], expected_tag: &str) -> Result<Vec<u8>, Error> {
         )));
     }
     Ok(block.contents().to_vec())
+}
+
+/// Decodes every PEM block in `input`, returning each block's banner and
+/// contents in order.
+pub fn decode_all(input: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    let blocks = pem::parse_many(input).map_err(|e| Error::Pem(e.to_string()))?;
+    Ok(blocks
+        .into_iter()
+        .map(|b| (b.tag().to_string(), b.into_contents()))
+        .collect())
 }
 
 pub fn encode(tag: &str, contents: &[u8]) -> String {

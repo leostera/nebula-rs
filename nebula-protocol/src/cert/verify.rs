@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 
 use crate::cert::der::{Certificate, Curve, Details, Network, family_bits, show};
+use crate::cert::pem;
 use crate::error::Error;
 
 impl Certificate {
@@ -132,6 +133,70 @@ pub fn verify_host_cert(cert: &Certificate, ca: &Certificate, now_unix: i64) -> 
         return Err(Error::CertNoNetworks);
     }
     Ok(())
+}
+
+/// The trusted CAs, as Go's `NewCAPoolFromPEMReader` loads them from
+/// `pki.ca`: every certificate in the bundle, so that CA rotation works.
+#[derive(Debug, Clone)]
+pub struct CaPool {
+    /// Each CA with its fingerprint, which a host certificate names as its
+    /// issuer.
+    cas: Vec<(String, Certificate)>,
+}
+
+impl CaPool {
+    /// Loads every certificate in a PEM bundle. As in Go, each must be a
+    /// self-signed CA. CAs this crate cannot use (v1 certificates and P-256
+    /// CAs) are skipped, the way Go skips versions and curves it does not
+    /// know; a bundle left with no usable CA is an error.
+    pub fn from_pem(input: &[u8]) -> Result<Self, Error> {
+        let mut cas = Vec::new();
+        for (i, (tag, der)) in crate::cert::pem::decode_all(input)?.into_iter().enumerate() {
+            let n = i + 1;
+            match tag.as_str() {
+                pem::CERTIFICATE_V2_BANNER => {}
+                pem::CERTIFICATE_V1_BANNER => continue,
+                other => {
+                    return Err(Error::Pem(format!(
+                        "CA bundle block {n}: unexpected PEM tag {other:?}"
+                    )));
+                }
+            }
+            let ca = Certificate::decode(&der)?;
+            if !ca.details.is_ca {
+                return Err(Error::Pem(format!(
+                    "CA bundle block {n}: {:?} is not a CA",
+                    ca.details.name
+                )));
+            }
+            if ca.curve != Curve::Curve25519 {
+                continue;
+            }
+            if ca.check_signature(&ca.public_key).is_err() {
+                return Err(Error::Pem(format!(
+                    "CA bundle block {n}: {:?} is not self-signed",
+                    ca.details.name
+                )));
+            }
+            cas.push((ca.fingerprint(), ca));
+        }
+        if cas.is_empty() {
+            return Err(Error::Pem("CA bundle has no usable CA certificate".into()));
+        }
+        Ok(CaPool { cas })
+    }
+
+    /// Finds the CA `cert` names as its issuer (Go's `GetCAForCert`) and
+    /// verifies `cert` against it.
+    pub fn verify(&self, cert: &Certificate, now_unix: i64) -> Result<(), Error> {
+        let issuer = hex::encode(&cert.details.issuer);
+        let (_, ca) = self
+            .cas
+            .iter()
+            .find(|(fp, _)| *fp == issuer)
+            .ok_or(Error::CertUntrusted)?;
+        verify_host_cert(cert, ca, now_unix)
+    }
 }
 
 #[cfg(test)]
@@ -289,5 +354,63 @@ mod tests {
                 other => panic!("want CertConstraint({want:?}), got {other:?}"),
             }
         }
+    }
+
+    fn pem_of(cert: &Certificate) -> Vec<u8> {
+        pem::encode(pem::CERTIFICATE_V2_BANNER, &cert.encode()).into_bytes()
+    }
+
+    /// A self-signed CA for a fresh key, as `constrained_ca` but unrelated
+    /// to the fixtures.
+    fn other_ca() -> Vec<u8> {
+        pem_of(&constrained_ca(&ed25519_dalek::SigningKey::from_bytes(
+            &[3; 32],
+        )))
+    }
+
+    /// Go's `NewCAPoolFromPEMReader` trusts every CA in the bundle.
+    #[test]
+    fn a_ca_pool_trusts_every_ca_in_the_bundle() {
+        let host = load("host-a.crt");
+        let now = host.details.not_before + 60;
+        for bundle in [
+            [other_ca(), fixture("ca.crt")].concat(),
+            [fixture("ca.crt"), other_ca()].concat(),
+        ] {
+            CaPool::from_pem(&bundle)
+                .unwrap()
+                .verify(&host, now)
+                .unwrap();
+        }
+        let err = CaPool::from_pem(&other_ca())
+            .unwrap()
+            .verify(&host, now)
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::CertUntrusted), "{err:?}");
+    }
+
+    #[test]
+    fn a_ca_pool_refuses_hosts_and_certs_not_self_signed() {
+        let host = fixture("host-a.crt");
+        let err = CaPool::from_pem(&[fixture("ca.crt"), host].concat()).unwrap_err();
+        assert!(err.to_string().contains("not a CA"), "{err}");
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let mut forged = constrained_ca(&key);
+        forged.public_key = vec![5; 32];
+        let err = CaPool::from_pem(&pem_of(&forged)).unwrap_err();
+        assert!(err.to_string().contains("not self-signed"), "{err}");
+    }
+
+    /// Go also loads v1 CAs; this crate cannot use them, so it skips them
+    /// as Go skips versions it does not know.
+    #[test]
+    fn a_ca_pool_skips_v1_certificates_but_needs_one_usable_ca() {
+        let v1 = pem::encode(pem::CERTIFICATE_V1_BANNER, b"protobuf").into_bytes();
+        let pool = CaPool::from_pem(&[v1.clone(), fixture("ca.crt")].concat()).unwrap();
+        let host = load("host-a.crt");
+        pool.verify(&host, host.details.not_before + 60).unwrap();
+        assert!(CaPool::from_pem(&v1).is_err());
+        assert!(CaPool::from_pem(b"").is_err());
     }
 }

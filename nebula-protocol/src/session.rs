@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::{Instant, timeout_at};
 
 use crate::cert::der::{Certificate, Curve, Network};
-use crate::cert::verify::verify_host_cert;
+use crate::cert::verify::CaPool;
 use crate::error::Error;
 use crate::handshake::{self, Cipher};
 use crate::header::{self, Header};
@@ -26,6 +26,8 @@ use crate::wire::NebulaMeta;
 use crate::wire::nebula_meta::MessageType as LighthouseMessageType;
 
 pub struct SessionConfig {
+    /// One or more CA certificates (Nebula's `pki.ca`). A peer is trusted
+    /// when any of them issued its certificate.
     pub ca_cert_pem: Vec<u8>,
     pub host_cert_pem: Vec<u8>,
     pub host_key_pem: Vec<u8>,
@@ -130,7 +132,7 @@ struct Established {
 
 struct Inner {
     socket: Arc<UdpSocket>,
-    ca_cert: Certificate,
+    ca_pool: CaPool,
     host_cert: Certificate,
     host_private_key: [u8; 32],
     cipher: Cipher,
@@ -216,7 +218,7 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
         else {
             return;
         };
-        if verify_host_cert(&their_cert, &inner.ca_cert, now_unix()).is_err() {
+        if inner.ca_pool.verify(&their_cert, now_unix()).is_err() {
             return;
         }
         let Some(vpn_addr) = their_cert.details.networks.first().map(|n| n.addr) else {
@@ -308,7 +310,7 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
         else {
             return;
         };
-        if verify_host_cert(&their_cert, &inner.ca_cert, now_unix()).is_err() {
+        if inner.ca_pool.verify(&their_cert, now_unix()).is_err() {
             return;
         }
         let Some(vpn_addr) = their_cert.details.networks.first().map(|n| n.addr) else {
@@ -737,9 +739,7 @@ impl Session {
     }
 
     async fn build(config: SessionConfig, socket: UdpSocket) -> Result<Self, Error> {
-        let ca_der =
-            crate::cert::pem::decode(&config.ca_cert_pem, crate::cert::pem::CERTIFICATE_V2_BANNER)?;
-        let ca_cert = Certificate::decode(&ca_der)?;
+        let ca_pool = CaPool::from_pem(&config.ca_cert_pem)?;
         let host_der = crate::cert::pem::decode(
             &config.host_cert_pem,
             crate::cert::pem::CERTIFICATE_V2_BANNER,
@@ -773,7 +773,7 @@ impl Session {
 
         let inner = Arc::new(Mutex::new(Inner {
             socket: socket.clone(),
-            ca_cert,
+            ca_pool,
             host_cert,
             host_private_key,
             cipher: config.cipher,
