@@ -6,6 +6,7 @@ pub mod error;
 pub mod handshake;
 pub mod header;
 pub mod lighthouse;
+mod local_addrs;
 pub mod session;
 pub mod transport;
 pub mod wire;

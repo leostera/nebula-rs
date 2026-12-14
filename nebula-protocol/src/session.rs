@@ -21,6 +21,7 @@ use crate::error::Error;
 use crate::handshake::{self, Cipher};
 use crate::header::{self, Header};
 use crate::lighthouse;
+use crate::local_addrs;
 use crate::transport::Transport;
 use crate::wire::NebulaMeta;
 use crate::wire::nebula_meta::MessageType as LighthouseMessageType;
@@ -611,8 +612,10 @@ fn maintain(inner: &mut Inner) {
     if now >= inner.next_lighthouse_update {
         inner.next_lighthouse_update = now + LIGHTHOUSE_UPDATE_INTERVAL;
         if !inner.lighthouses.is_empty() {
-            let payload = lighthouse::host_update_notification(inner.vpn_addr, &[inner.local_addr])
-                .encode_to_vec();
+            let reachable_at =
+                local_addrs::advertised(inner.local_addr, &inner.host_cert.details.networks);
+            let payload =
+                lighthouse::host_update_notification(inner.vpn_addr, &reachable_at).encode_to_vec();
             for lighthouse in inner.lighthouses.clone() {
                 send_lighthouse(inner, lighthouse, &payload);
             }
@@ -833,14 +836,18 @@ impl Session {
     /// encrypted `LIGHTHOUSE`-type packet over that tunnel — matching real
     /// nebula, which never accepts an unauthenticated lighthouse packet.
     async fn register_with_lighthouses(&self) -> Result<(), Error> {
-        let (lighthouses, vpn_addr) = {
+        let (lighthouses, vpn_addr, reachable_at) = {
             let inner = self.inner.lock().await;
-            (inner.lighthouses.clone(), inner.vpn_addr)
+            (
+                inner.lighthouses.clone(),
+                inner.vpn_addr,
+                local_addrs::advertised(self.local_addr, &inner.host_cert.details.networks),
+            )
         };
         if lighthouses.is_empty() {
             return Ok(());
         }
-        let meta = lighthouse::host_update_notification(vpn_addr, &[self.local_addr]);
+        let meta = lighthouse::host_update_notification(vpn_addr, &reachable_at);
         let payload = meta.encode_to_vec();
         for lh in lighthouses {
             self.connect(lh).await?;
