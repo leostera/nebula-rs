@@ -82,8 +82,10 @@ impl<'a> Reader<'a> {
         if first & 0x80 == 0 {
             return Ok(first as usize);
         }
+        // DER, as `cryptobyte` reads it: at most four length octets, and
+        // the long form only when the short form cannot hold the length.
         let num_bytes = (first & 0x7f) as usize;
-        if num_bytes == 0 || num_bytes > 8 {
+        if num_bytes == 0 || num_bytes > 4 {
             return Err(Error::Der("unsupported length encoding".into()));
         }
         let end = self
@@ -97,7 +99,11 @@ impl<'a> Reader<'a> {
         let mut buf = [0u8; 8];
         buf[8 - num_bytes..].copy_from_slice(slice);
         self.pos = end;
-        Ok(u64::from_be_bytes(buf) as usize)
+        let len = u64::from_be_bytes(buf);
+        if len < 0x80 || slice[0] == 0 {
+            return Err(Error::Der("non-minimal length encoding".into()));
+        }
+        Ok(len as usize)
     }
 
     /// Reads a TLV whose tag must exactly match `expected_tag`, returning its content bytes.
@@ -161,6 +167,10 @@ fn encode_der_int(v: i64) -> Vec<u8> {
 fn decode_der_int(b: &[u8]) -> Result<i64, Error> {
     if b.is_empty() || b.len() > 8 {
         return Err(Error::Der("invalid integer length".into()));
+    }
+    // `cryptobyte`'s `checkASN1Integer`: no redundant leading 0x00 or 0xff.
+    if b.len() > 1 && ((b[0] == 0 && b[1] & 0x80 == 0) || (b[0] == 0xff && b[1] & 0x80 != 0)) {
+        return Err(Error::Der("non-minimal integer encoding".into()));
     }
     let mut buf = if b[0] & 0x80 != 0 {
         [0xffu8; 8]
@@ -412,7 +422,13 @@ fn decode_details(raw_tlv: &[u8]) -> Result<Details, Error> {
         }
     }
 
-    let is_ca = r.read_tlv_opt(TAG_DETAILS_IS_CA)?.is_some();
+    // Go's `readOptionalASN1Boolean`: one content byte, any non-zero
+    // value is true.
+    let is_ca = match r.read_tlv_opt(TAG_DETAILS_IS_CA)? {
+        None => false,
+        Some([b]) => *b > 0,
+        Some(_) => return Err(Error::Der("invalid is_ca encoding".into())),
+    };
     let not_before = decode_der_int(r.read_tlv(TAG_DETAILS_NOT_BEFORE)?)?;
     let not_after = decode_der_int(r.read_tlv(TAG_DETAILS_NOT_AFTER)?)?;
     let issuer = r.read_tlv_opt(TAG_DETAILS_ISSUER)?.unwrap_or(&[]).to_vec();
@@ -694,5 +710,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// DER as `cryptobyte` reads it: lengths in the shortest form, at most
+    /// four length octets.
+    #[test]
+    fn lengths_must_be_minimal_der() {
+        let read = |b: &[u8]| Reader::new(b).read_tlv(0x80).map(<[u8]>::len);
+        assert_eq!(read(&[0x80, 0x04, b'h', b'o', b's', b't']).unwrap(), 4);
+        assert!(read(&[0x80, 0x81, 0x04, b'h', b'o', b's', b't']).is_err());
+        let long = [&[0x80, 0x81, 0x80][..], &[b'x'; 0x80]].concat();
+        assert_eq!(read(&long).unwrap(), 0x80);
+        let padded = [&[0x80, 0x82, 0x00, 0x80][..], &[b'x'; 0x80]].concat();
+        assert!(read(&padded).is_err());
+        assert!(read(&[0x80, 0x85, 0, 0, 0, 0, 1, b'x']).is_err());
+    }
+
+    /// `cryptobyte`'s `checkASN1Integer`.
+    #[test]
+    fn integers_must_be_minimal_der() {
+        assert_eq!(decode_der_int(&[0x05]).unwrap(), 5);
+        assert_eq!(decode_der_int(&[0x00, 0x80]).unwrap(), 0x80);
+        assert_eq!(decode_der_int(&[0xff, 0x7f]).unwrap(), -129);
+        assert!(decode_der_int(&[0x00, 0x05]).is_err());
+        assert!(decode_der_int(&[0xff, 0x80]).is_err());
+        assert!(decode_der_int(&[]).is_err());
+    }
+
+    /// Host details whose `is_ca` field has the given content bytes.
+    fn details_with_is_ca(content: &[u8]) -> Vec<u8> {
+        let mut d = reencoded(|_| {}).details;
+        d.is_ca = true;
+        let outer = encode_details(&d);
+        let inner = Reader::new(&outer).read_tlv(TAG_CERT_DETAILS).unwrap();
+        let at = inner
+            .windows(3)
+            .position(|w| w == [TAG_DETAILS_IS_CA, 1, 0xff])
+            .unwrap();
+        let mut is_ca = Vec::new();
+        write_tlv(&mut is_ca, TAG_DETAILS_IS_CA, content);
+        let inner = [&inner[..at], &is_ca, &inner[at + 3..]].concat();
+        let mut out = Vec::new();
+        write_tlv(&mut out, TAG_CERT_DETAILS, &inner);
+        out
+    }
+
+    /// Go's `readOptionalASN1Boolean` reads the value: an explicit FALSE is
+    /// a host certificate, and the content must be exactly one byte.
+    #[test]
+    fn is_ca_is_read_by_value() {
+        assert!(!decode_details(&details_with_is_ca(&[0x00])).unwrap().is_ca);
+        assert!(decode_details(&details_with_is_ca(&[0x01])).unwrap().is_ca);
+        assert!(decode_details(&details_with_is_ca(&[0xff])).unwrap().is_ca);
+        assert!(decode_details(&details_with_is_ca(&[])).is_err());
+        assert!(decode_details(&details_with_is_ca(&[0xff, 0xff])).is_err());
     }
 }
