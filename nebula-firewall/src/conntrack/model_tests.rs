@@ -9,7 +9,7 @@ enum Action {
         flow: usize,
         incoming: bool,
         #[ephyra(gen = gens::int(0..=7))]
-        version: u16,
+        version: u64,
     },
     Remove(#[ephyra(gen = gens::int(0..=5))] usize),
     Advance(#[ephyra(gen = gens::int(0..=11))] u64),
@@ -34,7 +34,7 @@ fn size(actions: &[Action]) -> u64 {
                     flow,
                     incoming,
                     version,
-                } => *flow as u64 + u64::from(*incoming) + u64::from(*version),
+                } => *flow as u64 + u64::from(*incoming) + *version,
                 Action::Remove(flow) | Action::Lookup(flow) => *flow as u64,
                 Action::Advance(seconds) => *seconds,
             }

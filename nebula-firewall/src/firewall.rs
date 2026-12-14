@@ -37,7 +37,7 @@ pub enum DropReason {
 }
 
 struct VersionedRules {
-    version: u16,
+    version: u64,
     rules: Arc<RuleSet>,
 }
 
@@ -150,7 +150,10 @@ impl Firewall {
     /// matching Go's own hot-reload behavior.
     pub fn reload(&self, rules: RuleSet) {
         let mut guard = self.rules.write().unwrap();
-        guard.version = guard.version.wrapping_add(1);
+        // 64 bits never wrap, so an old conntrack entry can never match a
+        // later ruleset by accident. Go resets conntrack when its 16-bit
+        // version wraps (`reloadFirewall`, interface.go) instead.
+        guard.version += 1;
         guard.rules = Arc::new(rules);
     }
 

@@ -8,7 +8,7 @@ use crate::packet::Packet;
 struct ConnEntry {
     expires: Instant,
     incoming: bool,
-    rules_version: u16,
+    rules_version: u64,
 }
 
 /// Tracks flows that have already passed rule evaluation so subsequent
@@ -62,7 +62,7 @@ impl Conntrack {
 
     /// Looks up `packet`, purging expired entries first. Returns
     /// `(incoming, rules_version)` if a live entry exists.
-    pub(crate) fn get(&mut self, packet: &Packet, now: Instant) -> Option<(bool, u16)> {
+    pub(crate) fn get(&mut self, packet: &Packet, now: Instant) -> Option<(bool, u64)> {
         self.purge_expired(now);
         self.conns
             .get(packet)
@@ -77,7 +77,7 @@ impl Conntrack {
         &mut self,
         packet: Packet,
         incoming: bool,
-        rules_version: u16,
+        rules_version: u64,
         now: Instant,
         timeout: Duration,
     ) {
