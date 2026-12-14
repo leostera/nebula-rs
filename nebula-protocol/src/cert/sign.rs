@@ -5,12 +5,9 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 
-use std::net::IpAddr;
-
-use crate::cert::der::{
-    self, Certificate, Curve, Details, Network, encode_details, family_bits, show,
-};
+use crate::cert::der::{self, Certificate, Curve, Details, encode_details};
 use crate::cert::pem;
+use crate::cert::verify::check_ca_constraints;
 use crate::error::Error;
 
 pub use crate::cert::der::MAX_NAME_LEN;
@@ -65,7 +62,7 @@ impl CaKey {
         if details.is_ca {
             return fail("can not sign a CA certificate with another".into());
         }
-        check_ca_constraints(ca, &details)?;
+        check_ca_constraints(ca, &details).map_err(Error::CertSign)?;
         validate(&mut details, public_key)?;
         details.issuer = hex::decode(ca.fingerprint()).expect("fingerprint is hex");
 
@@ -79,60 +76,6 @@ impl CaKey {
         cert.signature = self.0.sign(&cert.signing_bytes()).to_bytes().to_vec();
         Ok(cert)
     }
-}
-
-/// Go's `signingNetwork.Contains(cert.Addr()) && signing.Bits() <= cert.Bits()`.
-fn contains(outer: &Network, inner: &Network) -> bool {
-    let (o, i) = match (outer.addr, inner.addr) {
-        (IpAddr::V4(o), IpAddr::V4(i)) => (u128::from(u32::from(o)), u128::from(u32::from(i))),
-        (IpAddr::V6(o), IpAddr::V6(i)) => (u128::from(o), u128::from(i)),
-        _ => return false,
-    };
-    if outer.prefix_len > inner.prefix_len || outer.prefix_len > family_bits(outer) {
-        return false;
-    }
-    let shift = u32::from(family_bits(outer) - outer.prefix_len);
-    shift >= 128 || o >> shift == i >> shift
-}
-
-/// `checkCAConstraints` (cert/ca_pool.go).
-fn check_ca_constraints(ca: &Certificate, d: &Details) -> Result<(), Error> {
-    let fail = |m: String| Err(Error::CertSign(m));
-    if d.not_after > ca.details.not_after {
-        return fail("certificate expires after signing certificate".into());
-    }
-    if d.not_before < ca.details.not_before {
-        return fail("certificate is valid before the signing certificate".into());
-    }
-    if !ca.details.groups.is_empty()
-        && let Some(g) = d.groups.iter().find(|g| !ca.details.groups.contains(g))
-    {
-        return fail(format!(
-            "certificate contained a group not present on the signing ca: {g}"
-        ));
-    }
-    for (ca_nets, nets, what) in [
-        (&ca.details.networks, &d.networks, "network assignment"),
-        (
-            &ca.details.unsafe_networks,
-            &d.unsafe_networks,
-            "unsafe network",
-        ),
-    ] {
-        if ca_nets.is_empty() {
-            continue;
-        }
-        if let Some(n) = nets
-            .iter()
-            .find(|n| !ca_nets.iter().any(|c| contains(c, n)))
-        {
-            return fail(format!(
-                "certificate contained a {what} outside the limitations of the signing ca: {}",
-                show(n)
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Go's validation, plus the 32-byte X25519 key a host certificate needs
@@ -151,6 +94,7 @@ fn validate(d: &mut Details, public_key: &[u8]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cert::der::Network;
     use crate::cert::verify::verify_host_cert;
 
     fn fixture(name: &str) -> Vec<u8> {

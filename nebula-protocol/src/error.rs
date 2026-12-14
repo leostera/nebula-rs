@@ -23,6 +23,9 @@ pub enum Error {
     #[error("certificate was not issued by the configured CA")]
     CertUntrusted,
 
+    #[error("certificate violates its CA's constraints: {0}")]
+    CertConstraint(String),
+
     #[error("certificate contains no networks")]
     CertNoNetworks,
 

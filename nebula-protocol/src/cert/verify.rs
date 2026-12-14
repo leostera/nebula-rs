@@ -6,7 +6,9 @@
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use crate::cert::der::{Certificate, Curve};
+use std::net::IpAddr;
+
+use crate::cert::der::{Certificate, Curve, Details, Network, family_bits, show};
 use crate::error::Error;
 
 impl Certificate {
@@ -53,10 +55,67 @@ impl Certificate {
     }
 }
 
+/// Go's `signingNetwork.Contains(cert.Addr()) && signing.Bits() <= cert.Bits()`.
+fn contains(outer: &Network, inner: &Network) -> bool {
+    let (o, i) = match (outer.addr, inner.addr) {
+        (IpAddr::V4(o), IpAddr::V4(i)) => (u128::from(u32::from(o)), u128::from(u32::from(i))),
+        (IpAddr::V6(o), IpAddr::V6(i)) => (u128::from(o), u128::from(i)),
+        _ => return false,
+    };
+    if outer.prefix_len > inner.prefix_len || outer.prefix_len > family_bits(outer) {
+        return false;
+    }
+    let shift = u32::from(family_bits(outer) - outer.prefix_len);
+    shift >= 128 || o >> shift == i >> shift
+}
+
+/// `checkCAConstraints` (cert/ca_pool.go).
+/// Run when signing and, as in `CAPool.VerifyCertificate`, on every peer
+/// certificate.
+pub(crate) fn check_ca_constraints(ca: &Certificate, d: &Details) -> Result<(), String> {
+    let fail = |m: String| Err(m);
+    if d.not_after > ca.details.not_after {
+        return fail("certificate expires after signing certificate".into());
+    }
+    if d.not_before < ca.details.not_before {
+        return fail("certificate is valid before the signing certificate".into());
+    }
+    if !ca.details.groups.is_empty()
+        && let Some(g) = d.groups.iter().find(|g| !ca.details.groups.contains(g))
+    {
+        return fail(format!(
+            "certificate contained a group not present on the signing ca: {g}"
+        ));
+    }
+    for (ca_nets, nets, what) in [
+        (&ca.details.networks, &d.networks, "network assignment"),
+        (
+            &ca.details.unsafe_networks,
+            &d.unsafe_networks,
+            "unsafe network",
+        ),
+    ] {
+        if ca_nets.is_empty() {
+            continue;
+        }
+        if let Some(n) = nets
+            .iter()
+            .find(|n| !ca_nets.iter().any(|c| contains(c, n)))
+        {
+            return fail(format!(
+                "certificate contained a {what} outside the limitations of the signing ca: {}",
+                show(n)
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Verifies that `cert` was issued by `ca` (issuer fingerprint match,
-/// signature check, and validity window) and is not itself a CA
-/// certificate. Mirrors the checks `ixHandshakeStage1`/`ixHandshakeStage2`
-/// perform via `CAPool.VerifyCertificate` before trusting a peer's cert.
+/// signature check, validity window and the CA's constraints) and is not
+/// itself a CA certificate. Mirrors the checks
+/// `ixHandshakeStage1`/`ixHandshakeStage2` perform via
+/// `CAPool.VerifyCertificate` before trusting a peer's cert.
 pub fn verify_host_cert(cert: &Certificate, ca: &Certificate, now_unix: i64) -> Result<(), Error> {
     if cert.details.is_ca || !ca.details.is_ca {
         return Err(Error::CertSignatureInvalid);
@@ -68,6 +127,7 @@ pub fn verify_host_cert(cert: &Certificate, ca: &Certificate, now_unix: i64) -> 
         return Err(Error::CertUntrusted);
     }
     cert.check_signature(&ca.public_key)?;
+    check_ca_constraints(ca, &cert.details).map_err(Error::CertConstraint)?;
     if cert.details.networks.is_empty() {
         return Err(Error::CertNoNetworks);
     }
@@ -134,5 +194,100 @@ mod tests {
         let ca = load("ca.crt");
         let host = load("host-a.crt");
         assert_eq!(hex::encode(&host.details.issuer), ca.fingerprint());
+    }
+
+    /// Signs `details` for `public_key` with `key`, without the checks
+    /// `CaKey::sign` makes, as a careless or hostile signer could.
+    fn sign_raw(
+        key: &ed25519_dalek::SigningKey,
+        details: Details,
+        public_key: &[u8],
+    ) -> Certificate {
+        use ed25519_dalek::Signer;
+        let mut cert = Certificate {
+            raw_details: crate::cert::der::encode_details(&details),
+            details,
+            curve: Curve::Curve25519,
+            public_key: public_key.to_vec(),
+            signature: vec![],
+        };
+        cert.signature = key.sign(&cert.signing_bytes()).to_bytes().to_vec();
+        cert
+    }
+
+    fn net(s: &str) -> Network {
+        let (a, l) = s.split_once('/').unwrap();
+        Network {
+            addr: a.parse().unwrap(),
+            prefix_len: l.parse().unwrap(),
+        }
+    }
+
+    /// A CA limited to 10.100.0.0/16, unsafe 192.168.0.0/16 and group
+    /// "ops", valid from 1,000 to 2,000.
+    fn constrained_ca(key: &ed25519_dalek::SigningKey) -> Certificate {
+        let details = Details {
+            name: "constrained".into(),
+            networks: vec![net("10.100.0.0/16")],
+            unsafe_networks: vec![net("192.168.0.0/16")],
+            groups: vec!["ops".into()],
+            is_ca: true,
+            not_before: 1_000,
+            not_after: 2_000,
+            issuer: vec![],
+        };
+        sign_raw(key, details, key.verifying_key().as_bytes())
+    }
+
+    /// `checkCAConstraints`, which Go runs on every peer certificate.
+    #[test]
+    fn certs_outside_the_cas_constraints_are_rejected() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let ca = constrained_ca(&key);
+        let host = |change: fn(&mut Details)| {
+            let mut d = Details {
+                name: "host".into(),
+                networks: vec![net("10.100.0.5/24")],
+                unsafe_networks: vec![net("192.168.1.0/24")],
+                groups: vec!["ops".into()],
+                is_ca: false,
+                not_before: 1_000,
+                not_after: 2_000,
+                issuer: hex::decode(ca.fingerprint()).unwrap(),
+            };
+            change(&mut d);
+            sign_raw(&key, d, &[7; 32])
+        };
+        verify_host_cert(&host(|_| {}), &ca, 1_500).unwrap();
+        type Case = (fn(&mut Details), &'static str);
+        let cases: [Case; 7] = [
+            (
+                |d| d.networks = vec![net("10.200.0.5/16")],
+                "network assignment",
+            ),
+            (
+                |d| d.networks = vec![net("10.100.0.5/8")],
+                "network assignment",
+            ),
+            (
+                |d| d.unsafe_networks = vec![net("172.16.0.0/24")],
+                "unsafe network",
+            ),
+            (
+                |d| d.unsafe_networks = vec![net("192.168.0.0/15")],
+                "unsafe network",
+            ),
+            (|d| d.groups.push("dev".into()), "group"),
+            (|d| d.not_before = 999, "valid before"),
+            (|d| d.not_after = 2_001, "expires after"),
+        ];
+        for (change, want) in cases {
+            match verify_host_cert(&host(change), &ca, 1_500) {
+                Err(crate::Error::CertConstraint(m)) => {
+                    assert!(m.contains(want), "{m:?} lacks {want:?}")
+                }
+                other => panic!("want CertConstraint({want:?}), got {other:?}"),
+            }
+        }
     }
 }
