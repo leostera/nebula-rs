@@ -176,17 +176,35 @@ fn allocate_index(inner: &mut Inner) -> u32 {
     }
 }
 
-fn set_current(inner: &mut Inner, vpn_addr: IpAddr, index: u32) {
-    if let Some(old) = inner.index_by_vpn_addr.insert(vpn_addr, index) {
-        // A peer we dialed may later initiate a new tunnel itself.
-        // Continue monitoring it across that change of direction.
-        if let Some(PeerState::Established(previous)) = inner.peers_by_index.remove(&old)
-            && previous.liveness.is_some()
-            && let Some(PeerState::Established(current)) = inner.peers_by_index.get_mut(&index)
+/// Makes `index` the tunnel for every address in the peer's certificate,
+/// as Go indexes a host under each of its `vpnAddrs`.
+fn set_current(inner: &mut Inner, index: u32) {
+    let Some(PeerState::Established(peer)) = inner.peers_by_index.get(&index) else {
+        return;
+    };
+    let vpn_addrs: Vec<IpAddr> = peer.cert.details.networks.iter().map(|n| n.addr).collect();
+    let mut monitored = false;
+    for vpn_addr in vpn_addrs {
+        if let Some(old) = inner.index_by_vpn_addr.insert(vpn_addr, index)
+            && old != index
+            && let Some(PeerState::Established(previous)) = inner.peers_by_index.remove(&old)
         {
-            current.liveness = Some(Liveness::new());
+            monitored |= previous.liveness.is_some();
         }
     }
+    // A peer we dialed may later initiate a new tunnel itself. Continue
+    // monitoring it across that change of direction.
+    if monitored
+        && let Some(PeerState::Established(current)) = inner.peers_by_index.get_mut(&index)
+        && current.liveness.is_none()
+    {
+        current.liveness = Some(Liveness::new());
+    }
+    // A retired tunnel may have held addresses the new certificate does
+    // not; they no longer lead anywhere.
+    inner
+        .index_by_vpn_addr
+        .retain(|_, i| inner.peers_by_index.contains_key(i));
 }
 
 fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAddr) {
@@ -270,7 +288,7 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
                 remote_index: their_details.initiator_index,
             })),
         );
-        set_current(inner, vpn_addr, index);
+        set_current(inner, index);
     } else {
         // We are the initiator; hdr.remote_index is our own local index
         // for this in-progress handshake.
@@ -314,10 +332,13 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
         if inner.ca_pool.verify(&their_cert, now_unix()).is_err() {
             return;
         }
+        // The right host answered if any of its networks is the address we
+        // dialed (Go's correctHostResponded). Its first network, in
+        // canonical order, is the address the tunnel is known by.
         let Some(vpn_addr) = their_cert.details.networks.first().map(|n| n.addr) else {
             return;
         };
-        if vpn_addr != target {
+        if !their_cert.details.networks.iter().any(|n| n.addr == target) {
             return;
         }
         // Crossed handshakes can otherwise leave each side using the
@@ -349,7 +370,7 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
                 remote_index: their_details.responder_index,
             })),
         );
-        set_current(inner, vpn_addr, hdr.remote_index);
+        set_current(inner, hdr.remote_index);
         if let Some(tx) = ready {
             let _ = tx.send(true);
         }
@@ -374,6 +395,12 @@ fn handle_encrypted(inner: &mut Inner, hdr: &Header, aad: &[u8], body: &[u8]) {
     }
     out.truncate(len);
     let vpn_addr = peer.vpn_addr;
+    let from_lighthouse = peer
+        .cert
+        .details
+        .networks
+        .iter()
+        .any(|n| inner.lighthouses.contains(&n.addr));
     match hdr.type_ {
         header::message_type::MESSAGE => {
             if let Err(mpsc::error::TrySendError::Full(_)) =
@@ -382,7 +409,7 @@ fn handle_encrypted(inner: &mut Inner, hdr: &Header, aad: &[u8], body: &[u8]) {
                 inner.inbox_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
-        header::message_type::LIGHTHOUSE if inner.lighthouses.contains(&vpn_addr) => {
+        header::message_type::LIGHTHOUSE if from_lighthouse => {
             handle_lighthouse(inner, &out);
         }
         header::message_type::TEST if hdr.subtype == TEST_REQUEST => {
