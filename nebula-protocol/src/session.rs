@@ -124,6 +124,10 @@ struct Established {
     /// a firewall `PeerIdentity` for it (name/groups/networks).
     cert: Certificate,
     handshake_reply: Option<HandshakeReply>,
+    /// For a tunnel the peer initiated, the time its stage 0 carried (Go's
+    /// `lastHandshakeTime`). A stage 0 that is not newer cannot replace the
+    /// tunnel. `None` for a tunnel we initiated, which any stage 0 replaces.
+    handshake_time: Option<u64>,
     /// The *peer's* local index, stamped on the `remote_index` header
     /// field of every data packet we send them (nebula's
     /// `hostinfo.remoteIndexId`). Distinct from the key this session is
@@ -244,17 +248,36 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
             return;
         };
 
-        // A retry of the same Noise request must get the original reply.
-        // Re-running Noise would replace the responder's transport keys.
         if let Some(PeerState::Established(current)) = inner
             .index_by_vpn_addr
             .get(&vpn_addr)
-            .and_then(|index| inner.peers_by_index.get(index))
-            && let Some(previous) = &current.handshake_reply
-            && previous.request == body
+            .and_then(|index| inner.peers_by_index.get_mut(index))
         {
-            let _ = inner.socket.try_send_to(&previous.packet, from);
-            return;
+            // A retry of the same Noise request must get the original reply.
+            // Re-running Noise would replace the responder's transport keys.
+            if let Some(previous) = &current.handshake_reply
+                && previous.request == body
+            {
+                let _ = inner.socket.try_send_to(&previous.packet, from);
+                return;
+            }
+            // Stage 0 is not authenticated, so anyone can replay an earlier
+            // one or alter the current one. Only a newer handshake replaces
+            // a tunnel the peer initiated (CheckAndComplete's
+            // ErrExistingHostInfo). In case the peer really did lose the
+            // tunnel and its clock went back, check the tunnel instead, as Go
+            // does with a test packet: if the peer does not answer, liveness
+            // dials it again.
+            if current
+                .handshake_time
+                .is_some_and(|time| time >= their_details.time)
+            {
+                if current.liveness.is_none() {
+                    current.liveness = Some(Liveness::new());
+                }
+                send_test(inner, vpn_addr, TEST_REQUEST, &[]);
+                return;
+            }
         }
 
         let mut header_bytes = [0u8; header::LEN];
@@ -284,6 +307,7 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
                     request: body.to_vec(),
                     packet,
                 }),
+                handshake_time: Some(their_details.time),
                 // The initiator's index — where our outbound data packets go.
                 remote_index: their_details.initiator_index,
             })),
@@ -365,6 +389,7 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
                 vpn_addr,
                 cert: their_cert,
                 handshake_reply: None,
+                handshake_time: None,
                 // The responder's index, learned from the stage-2 reply — where
                 // our outbound data packets go.
                 remote_index: their_details.responder_index,
@@ -1180,6 +1205,7 @@ mod tests {
                 vpn_addr: peer,
                 cert,
                 handshake_reply: None,
+                handshake_time: None,
                 remote_index: 1,
             })),
         );
