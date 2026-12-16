@@ -343,26 +343,32 @@ fn handle_handshake(inner: &mut Inner, hdr: &Header, body: &[u8], from: SocketAd
         }
         let previous = pending.previous;
         let target = pending.target;
+        let candidates = Arc::clone(&pending.candidates);
         let ready = pending.ready.take();
         inner.peers_by_index.remove(&hdr.remote_index);
         let Ok((their_details, keys)) = result else {
+            forget_discovered(inner, target, &candidates);
             return;
         };
         let Ok(their_cert) =
             Certificate::recombine(&their_details.cert, &keys.remote_static, Curve::Curve25519)
         else {
+            forget_discovered(inner, target, &candidates);
             return;
         };
         if inner.ca_pool.verify(&their_cert, now_unix()).is_err() {
+            forget_discovered(inner, target, &candidates);
             return;
         }
         // The right host answered if any of its networks is the address we
         // dialed (Go's correctHostResponded). Its first network, in
         // canonical order, is the address the tunnel is known by.
         let Some(vpn_addr) = their_cert.details.networks.first().map(|n| n.addr) else {
+            forget_discovered(inner, target, &candidates);
             return;
         };
         if !their_cert.details.networks.iter().any(|n| n.addr == target) {
+            forget_discovered(inner, target, &candidates);
             return;
         }
         // Crossed handshakes can otherwise leave each side using the
