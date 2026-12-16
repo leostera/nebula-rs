@@ -1190,6 +1190,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wrong_peer_at_discovered_address_allows_a_fresh_lookup() {
+        let session = test_session().await;
+        let peer: IpAddr = "10.100.0.9".parse().unwrap();
+        let lighthouse: IpAddr = "10.100.0.20".parse().unwrap();
+        // A different valid Nebula host (10.100.0.2) now occupies the UDP
+        // address previously cached for 10.100.0.9.
+        let wrong_peer = Session::new(SessionConfig {
+            ca_cert_pem: include_bytes!("../tests/fixtures/ca.crt").to_vec(),
+            host_cert_pem: include_bytes!("../tests/fixtures/host-b.crt").to_vec(),
+            host_key_pem: include_bytes!("../tests/fixtures/host-b.key").to_vec(),
+            cipher: Cipher::AesGcm,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            lighthouses: vec![],
+            static_hosts: vec![],
+        })
+        .await
+        .unwrap();
+        let candidate = wrong_peer.local_addr().unwrap();
+        {
+            let mut inner = session.inner.lock().await;
+            inner.lighthouses.push(lighthouse);
+            inner.discovered_addrs.insert(peer, Arc::from([candidate]));
+        }
+        assert!(session.connect(peer).await.is_err());
+        let mut retry = Box::pin(session.resolve(peer));
+        assert_waiting(retry.as_mut()).await;
+        assert!(
+            session
+                .inner
+                .lock()
+                .await
+                .lighthouse_waiters
+                .contains_key(&peer)
+        );
+    }
+
+    #[tokio::test]
     async fn full_data_inbox_drops_packets_and_recovers_after_drain() {
         let session = test_session().await;
         let peer = "10.100.0.2".parse().unwrap();
